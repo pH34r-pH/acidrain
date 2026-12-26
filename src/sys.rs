@@ -65,6 +65,9 @@ pub struct Stats {
     pub faults: f32,
     pub running: std::collections::HashSet<String>,
     sensors: Sensors,
+    /// Live connections to each nation, judged by the program that holds them
+    pub links: HashMap<&'static str, u32>,
+    friends: HashMap<u32, &'static str>,
     ticks: u64,
     last_ms: u64,
     last_proc_ms: u64,
@@ -92,6 +95,7 @@ impl Stats {
         self.sensors(now);
         if self.ticks % 3 == 0 {
             self.processes(now);
+            self.connections();
         }
         if self.ticks % 2 == 0 {
             if let Some(n) = &self.nvml {
@@ -166,6 +170,7 @@ impl Stats {
         let mut seen = HashMap::with_capacity(self.procs.len() + 16);
         let mut by: HashMap<String, (f32, f32)> = HashMap::new();
         self.running.clear();
+        self.friends.clear();
         self.compressed = 0.;
         let budget = now.saturating_sub(self.last_proc_ms) as f32 * 10_000. * self.threads.len().max(1) as f32;
         let mut p = self.buf.as_ptr() as *const u8;
@@ -182,6 +187,9 @@ impl Stats {
                     let used = self.procs.get(&pid).map_or(0, |old| (cpu - old).max(0));
                     let ws = if name.starts_with("vmmem") || name == "Memory Compression" { u(144) } else { u(8) } as f32 / GB;
                     seen.insert(pid, cpu);
+                    if let Some(n) = friend(&name) {
+                        self.friends.insert(pid as u32, n);
+                    }
                     if !self.running.contains(&name) {
                         self.running.insert(name.clone());
                     }
@@ -206,6 +214,32 @@ impl Stats {
         self.top_mem = v.iter().take(5).map(|(n, x)| (n.clone(), x.0)).collect();
         v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
         self.top_cpu = v.iter().take(5).map(|(n, x)| (n.clone(), if first { 0. } else { 100. * x.1 / budget })).collect();
+    }
+
+    /// Counts established TCP connections that leave this network. Only the owning program is looked at.
+    fn connections(&mut self) {
+        self.links.clear();
+        for (af, row, remote, state, pid) in [(2u32, 24usize, 12usize, 0usize, 20usize), (23, 56, 24, 48, 52)] {
+            unsafe {
+                let mut len = 0;
+                GetExtendedTcpTable(None, &mut len, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+                let mut b = vec![0u8; len as usize + 4096];
+                len = b.len() as u32;
+                if GetExtendedTcpTable(Some(b.as_mut_ptr() as _), &mut len, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0 {
+                    continue;
+                }
+                let u = |r: &[u8], o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
+                for r in b[4..].chunks_exact(row).take(u(&b, 0) as usize) {
+                    let a = &r[remote..];
+                    let near = if af == 2 { a[0] == 127 || a[0] == 10 || (a[0] == 192 && a[1] == 168) || (a[0] == 100 && a[1] & 0xC0 == 64) } else { a[..15].iter().all(|x| *x == 0) || a[0] & 0xFE == 0xFC || a[0] == 0xFE };
+                    if u(r, state) == 5 && !near {
+                        if let Some(n) = self.friends.get(&u(r, pid)) {
+                            *self.links.entry(*n).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn network(&mut self, now: u64) {
@@ -271,6 +305,17 @@ impl Stats {
         }
     }
 
+}
+
+/// Programs that mostly talk to one of the powers. Others are left out instead of guessed.
+fn friend(name: &str) -> Option<&'static str> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "codex" | "chatgpt" => "OpenAI",
+        "claude" => "Anthropic",
+        "git" | "git-remote-https" | "gh" | "onedrive" | "code" | "ms-teams" | "outlook" | "olk" => "Microsoft",
+        "agy" | "antigravity" | "chrome" | "googledrivefs" => "Alphabet",
+        _ => return None,
+    })
 }
 
 type Dev = *mut c_void;

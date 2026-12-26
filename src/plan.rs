@@ -61,19 +61,6 @@ pub struct Git {
 }
 
 impl Plan {
-    /// Share of recent AI spend by the nation that receives it, so its road carries the traffic.
-    pub fn traffic(&self) -> std::collections::HashMap<String, f32> {
-        let day = |m: &Meter| m.usd.iter().rev().take(3).sum::<f64>() as f32;
-        let all: f32 = self.meters.iter().map(day).sum::<f32>().max(1.);
-        let mut t = std::collections::HashMap::new();
-        for m in self.meters.iter().filter(|m| !m.nation.is_empty()) {
-            *t.entry(m.nation.clone()).or_insert(0.) += day(m) / all;
-        }
-        if self.git.days.last().is_some_and(|d| *d > 0) {
-            *t.entry("Microsoft".into()).or_insert(0.) += 0.15;
-        }
-        t
-    }
     /// The limit that matters most: one with an extra reset coming, then one in trouble, then the fullest.
     pub fn lead(&self, c: &Config, now: f64, off: i64) -> Option<(&Meter, &Window, Advice)> {
         let all = self.meters.iter().flat_map(|m| m.windows.iter().map(move |w| (m, w)));
@@ -111,9 +98,10 @@ pub struct Advice {
     pub head: String,
     pub detail: String,
     pub warn: bool,
-    /// Where the white mark goes on the bar, and what it means
+    /// Percent used when the window ends at this pace
     pub mark: f64,
-    pub mark_note: String,
+    /// percent per hour
+    pub pace: f64,
     pub reset_note: String,
 }
 pub fn span(h: f64) -> String {
@@ -139,37 +127,37 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
         let unused = 100. - land;
         let need = left / h.max(0.05);
         let (head, warn) = if left <= 0. {
-            ("Fully used".into(), false)
+            ("dry".into(), false)
         } else if unused < 1. {
-            (format!("On track, empty by {}", clock(now + left / p * 3600., off)), false)
+            (format!("dry {}", clock(now + left / p * 3600., off)), false)
         } else {
-            (format!("Speed up: {unused:.0}% would be lost"), true)
+            (format!("{unused:.0}% unused"), true)
         };
         return Advice {
             head,
             detail: format!("need {need:.1}%/h, running {p:.1}%/h"),
             warn,
             mark: land,
-            mark_note: format!("Dim cells: where this pace lands by {}", clock(t, off)),
-            reset_note: format!("extra reset {}, in {}", clock(t, off), span(h)),
+            pace: p,
+            reset_note: format!("extra reset {}", span(h)),
         };
     }
     let h = (official - now) / 3600.;
     let dry = if p > 0. { left / p } else { f64::INFINITY };
-    let (head, warn) = if left <= 0. {
-        ("Used up".into(), true)
+    let (head, warn) = if left < 0.5 {
+        ("dry".into(), true)
     } else if dry < h {
-        (format!("Empty in {}", span(dry)), true)
+        (format!("dry in {}", span(dry)), true)
     } else {
-        ("Lasts until reset".into(), false)
+        ("lasts".into(), false)
     };
     Advice {
         head,
         detail: format!("running {p:.1}%/h, safe is {:.1}%/h", left / h.max(0.05)),
         warn,
         mark: (used + p * h).min(100.),
-        mark_note: "Dim cells: where this pace lands by the reset".into(),
-        reset_note: format!("resets in {}", span(h)),
+        pace: p,
+        reset_note: format!("reset {}", span(h)),
     }
 }
 /// None when the reading is from a window that has ended.
@@ -296,7 +284,8 @@ fn walk(d: &Path, newer: f64, out: &mut Vec<PathBuf>) {
         }
     }
 }
-fn codex(old: Option<&Window>, now: f64) -> Option<Window> {
+/// The window, and when it was last read.
+fn codex(old: Option<&Window>, now: f64) -> Option<(Window, f64)> {
     let mut files = vec![];
     walk(&cfg::home().join(".codex/sessions"), now - 86400., &mut files);
     // Keep earlier readings: a busy session's tail may no longer reach back to them.
@@ -328,7 +317,7 @@ fn codex(old: Option<&Window>, now: f64) -> Option<Window> {
             _ => keep.push((p.0, p.1)),
         }
     }
-    Some(Window { name: "week".into(), used: last.1, resets_at: last.2, hours: last.3, seen: keep })
+    Some((Window { name: "week".into(), used: last.1, resets_at: last.2, hours: last.3, seen: keep }, last.0))
 }
 
 fn claude() -> Option<Meter> {
@@ -374,7 +363,11 @@ fn drop_ins(c: &Config, today: i64, now: f64) -> Vec<Meter> {
     let dir = cfg::dir().join("meters");
     let _ = std::fs::create_dir_all(&dir);
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).filter_map(|e| std::fs::read(e.path()).ok());
-    let commands = c.meters.iter().filter_map(|cmd| {
+    let commands = c.meters.iter().filter_map(|cmd| output(cmd));
+    files.chain(commands).filter_map(|b| drop_in(&b, today, now)).collect()
+}
+/// What a command prints, or nothing after 30 seconds.
+fn output(cmd: &[String]) -> Option<Vec<u8>> {
         let (exe, args) = cmd.split_first()?;
         let mut child = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).creation_flags(0x08000000).spawn().ok()?;
         let mut out = child.stdout.take()?;
@@ -390,8 +383,31 @@ fn drop_ins(c: &Config, today: i64, now: f64) -> Vec<Meter> {
         }
         let _ = child.kill(); // a stuck command must not stop the others
         None
-    });
-    files.chain(commands).filter_map(|b| drop_in(&b, today, now)).collect()
+}
+/// Quota from Google's own `agy usage`. It asks Google, so it runs at most every 15 minutes.
+fn antigravity(old: Option<&Meter>, now: f64) -> Option<Meter> {
+    if let Some(m) = old.filter(|m| !m.windows.is_empty() && now - m.at < 900.) {
+        return Some(m.clone());
+    }
+    // A winget install is on PATH only for programs started after it.
+    let local = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Microsoft/WinGet/Packages");
+    let found = std::fs::read_dir(local).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().starts_with("Google.AntigravityCLI")).map(|e| e.path().join("agy.exe")).filter(|p| p.exists());
+    let exe = found.map_or("agy".into(), |p| p.to_string_lossy().into_owned());
+    quota(&output(&[exe, "usage".into(), "--json".into()])?, now)
+}
+fn quota(json: &[u8], now: f64) -> Option<Meter> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let mut windows = vec![];
+    for g in v["command"]["data"]["groups"].as_array()? {
+        let group = g["name"].as_str()?.split_whitespace().next()?;
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            // An untouched allowance has no reset time, and nothing to say yet.
+            let (Some(left), Some(reset)) = (b["remaining_fraction"].as_f64(), b["reset_time"].as_str().and_then(cfg::parse_time)) else { continue };
+            let (name, hours) = if b["window"] == "5h" { ("5 hour", 5.) } else { ("week", 168.) };
+            windows.push(Window { name: format!("{group} {name}"), used: (100. * (1. - left)).clamp(0., 100.), resets_at: reset, hours, seen: vec![] });
+        }
+    }
+    Some(Meter { at: now, windows, ..Default::default() })
 }
 /// Adds or fills in a meter, and carries over earlier readings of the same window so pace can be worked out.
 fn merge(all: &mut Vec<Meter>, mut m: Meter, old: &[Meter], now: f64) {
@@ -470,9 +486,15 @@ pub fn collect() {
         };
         let mut m = Meter { id: id.into(), name: name.into(), nation: nation.into(), usd, tokens, ..Default::default() };
         if id == "codex" {
-            m.windows.extend(codex(was.and_then(|m| m.windows.first()), now));
-            m.at = m.windows.first().and_then(|w| w.seen.last()).map_or(0., |s| s.0);
-        } else if let Some(x) = (id == "claude").then(claude).flatten() {
+            if let Some((w, at)) = codex(was.and_then(|m| m.windows.first()), now) {
+                m.windows.push(w);
+                m.at = at;
+            }
+        } else if let Some(x) = match id {
+            "claude" => claude(),
+            "antigravity" => antigravity(was, now),
+            _ => None,
+        } {
             (m.windows, m.at) = (x.windows, x.at);
         }
         merge(&mut all, m, &old, now);
@@ -509,15 +531,15 @@ mod tests {
     fn burn_mode_wants_everything_used() {
         // 42% used, 14 hours to an extra reset, so 4.1%/h is needed.
         let slow = advise(42., Some(2.), 160. * H, Some(24. * H), 10. * H, 0);
-        assert!(slow.warn && slow.head == "Speed up: 30% would be lost" && slow.mark == 70., "{slow:?}");
+        assert!(slow.warn && slow.head == "30% unused" && slow.mark == 70., "{slow:?}");
         assert!(slow.detail.starts_with("need 4.1%/h"));
         let fast = advise(42., Some(8.), 160. * H, Some(24. * H), 10. * H, 0);
-        assert!(!fast.warn && fast.head == "On track, empty by 17:15", "{fast:?}");
+        assert!(!fast.warn && fast.head == "dry 17:15", "{fast:?}");
     }
     #[test]
     fn normal_mode_wants_it_to_last() {
         let a = advise(42., Some(6.), 168. * H, None, 7. * H, 0);
-        assert!(a.warn && a.head == "Empty in 10h", "{a:?}");
+        assert!(a.warn && a.head == "dry in 10h", "{a:?}");
         assert!(!advise(10., Some(0.1), 168. * H, None, 84. * H, 0).warn);
         // An extra reset later than the regular one changes nothing.
         assert_eq!(advise(42., Some(6.), 168. * H, Some(200. * H), 7. * H, 0), a);
@@ -539,6 +561,14 @@ mod tests {
         assert_eq!(all[0].windows[0].seen, [(now, 61.), (now + 60., 64.)]);
         let p = Plan { meters: all, ..Default::default() };
         assert_eq!(p.lead(&Config::default(), now, 0).unwrap().0.id, "newai");
+    }
+    #[test]
+    fn reads_antigravity_quota() {
+        let json = br#"{"command":{"data":{"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-27T07:54:15Z"},{"window":"5h","remaining_fraction":0.97,"reset_time":"2026-12-26T10:50:21Z"}]},
+            {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1}]}]}}}"#;
+        let m = quota(json, 5.).unwrap();
+        assert_eq!(m.windows.iter().map(|w| (w.name.as_str(), w.used.round(), w.hours)).collect::<Vec<_>>(), [("Gemini week", 75., 168.), ("Gemini 5 hour", 3., 5.)]);
     }
     #[test]
     fn pace_uses_recent_hours() {

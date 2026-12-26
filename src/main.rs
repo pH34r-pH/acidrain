@@ -5,6 +5,7 @@ mod audio;
 mod cfg;
 mod city;
 mod demo;
+mod forms;
 mod gfx;
 mod hist;
 mod live;
@@ -80,21 +81,25 @@ impl Screen {
         Px { x: f(r[0]), y: f(r[1]), w: f(r[2]), h: f(r[3]) }
     }
     /// Builds the city for this monitor. Needed again when colors, fonts or home change.
-    fn build(&mut self, k: &Skin, ink: &Ink, c: &Config, p: &Plan) -> Result<()> {
+    fn build(&mut self, k: &Skin, c: &Config) -> Result<()> {
         let (w, h) = (self.rect.right - self.rect.left, self.rect.bottom - self.rect.top);
-        let colors = Colors { primary: k.primary, secondary: k.secondary, warning: k.warning };
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);
+        let colors = Colors { primary: k.primary, secondary: k.secondary, warning: k.warning, house: c.house_colors.clamp(0., 1.) };
+        // Chat comes and goes, so it brings its own shade.
+        let quiet: Vec<[f32; 4]> = scene::panels(self.side).iter().filter(|p| p.0 != Id::Chat).map(|p| p.1).collect();
         self.wall = None; // free the old one first
-        self.wall = Some(City::new(self.side, w, h, colors, ink, c.home, threads, &p.traffic())?);
+        self.wall = Some(City::new(self.side, w, h, colors, c.home, &quiet)?);
         Ok(())
+    }
+    fn clip_panels(&self, dc: HDC) {
+        for v in self.views.iter().filter(|v| !v.ops.is_empty()) {
+            let r = self.px(v.at);
+            unsafe { ExcludeClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h) };
+        }
     }
     /// Keeps wall and particle drawing out from under the visible panels and the bars.
     fn clip(&self, dc: HDC) {
+        self.clip_panels(dc);
         unsafe {
-            for v in self.views.iter().filter(|v| !v.ops.is_empty()) {
-                let r = self.px(v.at);
-                ExcludeClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h);
-            }
             let r = self.px(scene::EQ);
             ExcludeClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h);
         }
@@ -115,7 +120,7 @@ impl Screen {
     }
     /// Repaints the wall. Panels are redrawn right after, on top of their new background.
     fn paint_wall(&mut self, dc: HDC) {
-        self.clip(dc);
+        self.clip_panels(dc);
         if let Some(w) = &self.wall {
             w.show(dc);
         }
@@ -148,7 +153,7 @@ impl Screen {
     fn paint_bars(&mut self, dc: HDC, level: &[f32], c: &Skin) -> Result<()> {
         let a = self.px(scene::EQ);
         let pitch = a.w as f32 / BARS as f32;
-        let bw = (pitch * 0.65) as i32;
+        let bw = (pitch * 0.38) as i32;
         for i in 0..BARS {
             let k = if self.side == 0 { BARS - 1 - i } else { i };
             let h = 4 + (level[k] * (a.h - 4) as f32) as i32;
@@ -161,8 +166,13 @@ impl Screen {
             if let Some(w) = &self.wall {
                 w.tint(&mut d, r);
             }
-            let col = if k < 9 { c.primary } else { c.secondary };
-            d.px()[((r.h - h) * r.w) as usize..].fill(col);
+            // Light rising off the water: a bright crest over a fading column
+            let glow = rgb(c.secondary);
+            for (i, q) in d.px().iter_mut().enumerate().skip(((r.h - h) * r.w) as usize) {
+                let down = (i as i32 / r.w - (r.h - h)) as f32;
+                let a = if down < 2. { 0.95 } else { 0.10 + 0.55 * (-down / 34.).exp() };
+                *q = pack(mix(rgb(*q), glow, a));
+            }
             d.blit(dc, r.x, r.y, r.w, r.h, 0, 0);
         }
         Ok(())
@@ -329,7 +339,10 @@ fn flow(h: &Hist, s: &Stats) -> Flow {
         reads: share(s.disk_read, s.disk_write),
         page: h.level(hist::FAULT, s.faults),
         threads: s.threads.clone(),
-        gpus: s.gpus.iter().map(|g| g.util as f32 / 100.).collect(),
+        gpus: s.gpus.iter().map(|g| (g.util as f32 / 100., g.used / g.total.max(0.1))).collect(),
+        memory: 1. - s.mem_free / s.mem_total.max(0.1),
+        low_memory: s.mem_total > 0. && s.mem_free < 1.,
+        links: s.links.clone(),
         hot: [s.cpu_temp > 85., s.gpus.first().is_some_and(|g| g.temp > 82), s.gpus.get(1).is_some_and(|g| g.temp > 82)],
     }
 }
@@ -348,7 +361,8 @@ fn collect_later() {
 }
 
 /// Stills of the real scene with demo audio and chat. Touches nothing on the desktop.
-fn shot(dir: &Path, fake: bool, frames: usize) -> Result<()> {
+/// `bare` leaves out panels and readings, which is the block-out the painted plates are made from.
+fn shot(dir: &Path, fake: bool, frames: usize, bare: bool) -> Result<()> {
     let (c, p, h, s) = if fake {
         demo::world()
     } else {
@@ -371,12 +385,18 @@ fn shot(dir: &Path, fake: bool, frames: usize) -> Result<()> {
             l.chat = [("demo_one", "demo message, short"), ("demo_two", "a longer demo message that has to wrap onto a second line to prove that wrapping works"), ("demo_three", "gg")].map(|(a, b)| (a.to_string(), b.to_string())).into();
         }
         for (i, sc) in screens().iter_mut().enumerate() {
-            sc.build(&k, &ink, &c, &p)?;
+            sc.build(&k, &c)?;
             let mut out = Dib::new(sc.rect.right - sc.rect.left, sc.rect.bottom - sc.rect.top)?;
             sc.paint_wall(out.dc);
+            if bare {
+                let idle = Flow { threads: vec![1.; 24], gpus: vec![(0., 1.); 2], ..Default::default() };
+                (0..40).for_each(|_| sc.animate(out.dc, &idle, 0.1, 0.));
+                out.save_bmp(&dir.join(format!("block-{i}{name}.bmp"))).ok();
+                continue;
+            }
             let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false };
             sc.paint_panels(out.dc, &ink, &world)?;
-            let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..64).map(|i| 0.2 + 0.6 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![0.18, 0.74], hot: [false; 3] };
+            let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..24).map(|i| 0.1 + 0.7 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![(0.18, 0.2), (0.74, 0.77)], memory: 0.61, low_memory: false, hot: [false; 3], links: [("OpenAI", 6), ("Anthropic", 4), ("Microsoft", 3)].into() };
             (0..90).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
             let demo: Vec<f32> = (0..BARS).map(|i| ((-(i as f32) / 18.).exp() * (0.65 + 0.35 * (i as f32 * 1.7).sin()) + 0.06).clamp(0., 1.)).collect();
             sc.paint_bars(out.dc, &demo, &k)?;
@@ -512,7 +532,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 }
                 if fresh {
                     for s in &mut list {
-                        s.build(&k, &ink, &c, &p)?;
+                        s.build(&k, &c)?;
                     }
                 }
                 let state = shared.lock().unwrap().clone();
@@ -542,15 +562,17 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
             }
 
             let awake = list.iter().any(|s| !s.covered);
+            // Windows' "Animation effects" switch turns off the atmosphere. Readings still move.
+            let mut fx = BOOL(1);
+            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut fx as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            let calm = !fx.as_bool();
             let dt = last_frame.elapsed().as_secs_f32().min(0.2);
             last_frame = Instant::now();
             if awake {
                 sound.poll();
                 for s in list.iter_mut().filter(|s| !s.covered) {
                     let dc = GetDC(Some(s.win));
-                    if c.motion > 0. {
-                        s.animate(dc, &f, dt, c.motion.min(1.));
-                    }
+                    s.animate(dc, &f, dt, if calm { 0. } else { c.motion.clamp(0., 1.) });
                     let r = s.paint_bars(dc, &sound.bars, &k);
                     ReleaseDC(Some(s.win), dc);
                     r?;
@@ -604,7 +626,10 @@ fn main() {
             return c.save();
         }
         let result = if let Some(i) = args.iter().position(|a| a == "--shot") {
-            shot(Path::new(args.get(i + 1).map_or(".", |s| s)), has("--demo"), if has("--frames") { 60 } else { 0 })
+            if let Some(t) = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|s| cfg::parse_time(s)) {
+                let _ = cfg::AT.set(t);
+            }
+            shot(Path::new(args.get(i + 1).map_or(".", |s| s)), has("--demo"), if has("--frames") { 60 } else { 0 }, has("--bare"))
         } else {
             // One instance at a time: ask the old one to leave, then take its place.
             let Ok(quit) = CreateEventW(None, false, false, w!("Local\\acidrain-quit")) else { return };

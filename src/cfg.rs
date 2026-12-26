@@ -11,6 +11,8 @@ pub fn dir() -> PathBuf {
     let _ = std::fs::create_dir_all(&d);
     d
 }
+/// A pretend time for the office lights, for `--shot --at 2026-12-15T10:00:00-08:00`
+pub static AT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0., |d| d.as_secs_f64())
 }
@@ -59,8 +61,10 @@ pub struct Config {
     pub names: std::collections::HashMap<String, String>,
     pub apps: Vec<App>,
     pub arrange: Vec<Slot>,
-    /// How much the wall moves, 0 (still) to 1
+    /// How much the atmosphere moves, 0 (still) to 1. Readings always move.
     pub motion: f32,
+    /// 1 shows the powers in their own colors, 0 paints them all in `primary`
+    pub house_colors: f32,
     /// Extra or announced usage resets. The planner aims to use everything up before one.
     pub resets: Vec<Reset>,
     pub style_windows: bool,
@@ -72,9 +76,9 @@ impl Default for Config {
         Config {
             primary: "#ff2e4d".into(),
             secondary: "#19d3ff".into(),
-            warning: "#ffb300".into(),
+            warning: "#ff2e4d".into(),
             presets: vec![
-                p("#ff2e4d", "#19d3ff", "#ffb300"),
+                p("#ff2e4d", "#19d3ff", "#ff2e4d"),
                 p("#fcee0a", "#00e5d0", "#ff3b30"),
                 p("#ff2bd6", "#22e0ff", "#ffc400"),
                 p("#19f0a8", "#7a5cff", "#ff5a36"),
@@ -83,7 +87,7 @@ impl Default for Config {
             twitch: String::new(),
             home: (34.05, -118.24),
             text_font: "Atkinson Hyperlegible Next".into(),
-            display_font: "Chakra Petch".into(),
+            display_font: "Space Grotesk".into(),
             meters: vec![],
             names: Default::default(),
             apps: [
@@ -100,6 +104,7 @@ impl Default for Config {
                 .map(|(p, at)| Slot { process: p.into(), monitor: 1, at })
                 .into(),
             motion: 1.,
+            house_colors: 1.,
             resets: vec![],
             style_windows: false,
         }

@@ -1,13 +1,13 @@
 # acidrain
 
-A live Windows 11 desktop that sits between your wallpaper and your icons: cyberspace as a megalopolis, with the AI powers as sovereign districts and your machine as a small outpost at the edge. Everything in it is a reading.
+A live Windows 11 desktop that sits between your wallpaper and your icons: cyberspace as a dark waterfront, with the AI powers as monuments on the far shore and your machine as a small rig in front of them.
 
-![Monitor 1: the Bay Area, with Asia on the horizon](docs/monitor-0.png)
-![Monitor 2: your machine, and the roads east](docs/monitor-1.png)
+![Monitor 1: monuments across the water](docs/monitor-0.png)
+![Monitor 2: your machine, and the shore behind it](docs/monitor-1.png)
 
 *Every number in these pictures is invented.*
 
-It is one small Rust program. It creates no GPU context, uses no plugins, and measured about 0.3% of a Ryzen 7900X with two 1440p monitors drawing and about 60 MB of memory. A monitor covered by a window is not drawn.
+It is one small Rust program. It creates no GPU context, uses no plugins, and measured 0.4% of a Ryzen 7900X with two 1440p monitors drawing and about 70 MB of memory. A monitor covered by a window is not drawn.
 
 ## Install
 
@@ -19,29 +19,32 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Autostart
 
 Add `-Style` to theme Windows too. To build from source, clone the repo and run the same command; you need [Rust](https://rustup.rs) and the Visual Studio C++ build tools. `install.ps1 -Uninstall` removes it.
 
-## The city is the readout
+## The scene
 
-![The city in motion](docs/motion.gif)
+![The scene in motion](docs/motion.gif)
 
-There is no background picture. The city is generated on black from data, so every window and moving light has a meaning.
+**The far shore.** Each company is a monument in its own style and colors, with no names. Left to right is the true compass bearing from your home. Depth is one-way light time along real backbone and submarine cable routes, simplified. Size follows market cap, from a snapshot taken on 26 December 2026. Office lights come on and go out over the working day in each company's own time zone. Beyond that they barely move.
 
-**The map.** The globe is warped around you. Direction is the true compass bearing, and depth is one-way light time along real backbone and submarine cable routes, simplified. Nearby on screen means nearby in milliseconds.
+**The rig**, in the second color, is your machine, and most of the motion is here:
 
-**The nations.** Each district's ground area is proportional to market cap, and its height to the square root. Figures are a snapshot from 26 December 2026.
-
-**The outpost**, in the second color, is your machine: one tower per CPU thread and per GPU, lit from the ground up by load. A tower takes the warning color when its chip runs hot.
-
-| Light | Reading, against your last 24 hours |
+| Light | Reading |
 |---|---|
-| Traffic on roads and cables | Network volume and direction. Roads to the AI labs you spend with, and to Microsoft on days you use GitHub, carry more of it |
-| Light climbing or descending the towers | Disk reads or writes |
-| Lit windows | More with more disk activity, on a slow tide |
+| Two thin bars in each gap | One CPU core and its two threads |
+| Two tall columns | GPUs: the fill is memory, and climbing light is load |
+| The waterline | Memory in use |
+| Platters | Disk. Light slides out for reads and in for writes |
+| Mast | Network. Light climbs for uploads and descends for downloads |
+| Traffic to the shore | Open connections to that company |
 | Rain | Memory paging |
 | Bars at the bottom | Sound, with bass meeting at the gap between monitors |
 
+A part takes the warning color when it runs hot or memory runs low. The faint sheets sliding in the sky are atmosphere, not data. `motion` turns them down, and they stop if Windows animations are off.
+
+**Paint your own.** The scene is generated, but painted plates can replace it one monitor at a time. Put `left-dark.png`, `left-lit.png` and `left-mask.png` (or `right-`) in `~/.acidrain/plates`: the scene with offices dark, the same scene with offices lit, and white where something solid should hide traffic. The live lights are drawn on top. `acidrain --shot DIR --bare` renders the generated scene to paint over.
+
 ## The panels
 
-- **Limits**, for every meter you have. The big one is the one that needs you most. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
+- **Limits**, for every meter you have. The big one is the one that needs you most, with its use since the reset and where this pace lands. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
 - **Burn per day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed.
 - **Machine.** Each strip is today's range, with ghosts of the mean, median and mode, and a block for now.
@@ -55,6 +58,7 @@ Panels fill in from what you have. Nothing here needs an API key.
 | Panel | Needs |
 |---|---|
 | Codex limit | Codex CLI or app, which logs limits locally |
+| Antigravity limits | The [`agy`](https://antigravity.google) command, signed in |
 | Claude limit | [`extras/claude-statusline.py`](extras/claude-statusline.py) as your status line |
 | Burn per day | [T3 Code](https://t3.codes), whose local usage cache it reads |
 | GitHub | [`gh`](https://cli.github.com), signed in |
@@ -95,6 +99,7 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 |---|---|
 | `primary`, `secondary`, `warning` | Current colors. `presets` lists sets of three |
 | `text_font`, `display_font` | Any family in `~/.acidrain/fonts` or installed in Windows. Try `Lexend` for text |
+| `house_colors` | 1 gives companies their own colors, 0 paints them all in `primary` |
 | `home` | Latitude and longitude the world is seen from. Los Angeles by default; a city is close enough |
 | `motion` | 0 is still, 1 is full |
 | `meters`, `names` | See above |
@@ -117,8 +122,10 @@ Built for two 2560x1440 monitors. Other 16:9 sizes scale. A third monitor repeat
 
 ## Code
 
-`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the city. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` renders the scene without touching your desktop.
+`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` renders the scene without touching your desktop.
 
 ## Credits
 
-Code: [Apache-2.0](LICENSE). Market caps are from companiesmarketcap.com. Fonts are under the SIL Open Font License: [Atkinson Hyperlegible Next](fonts/atkinsonhyperlegiblenext-OFL.txt), drawn by the Braille Institute to keep similar characters distinct; [Lexend](fonts/lexend-OFL.txt), drawn for reading fluency; and [Chakra Petch](fonts/chakrapetch-OFL.txt).
+Code: [Apache-2.0](LICENSE). Market caps are from companiesmarketcap.com. Fonts are under the SIL Open Font License: [Atkinson Hyperlegible Next](fonts/atkinsonhyperlegiblenext-OFL.txt), drawn by the Braille Institute to keep similar characters distinct; [Lexend](fonts/lexend-OFL.txt), drawn for reading fluency; [Space Grotesk](fonts/spacegrotesk-OFL.txt), [IBM Plex Mono](fonts/ibmplexmono-OFL.txt) and [Chakra Petch](fonts/chakrapetch-OFL.txt).
+
+Company monuments are original designs. acidrain is not affiliated with or endorsed by any of them.
