@@ -1,6 +1,7 @@
 //! Settings in ~/.acidrain/config.json. Edits are picked up while running.
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn home() -> PathBuf {
@@ -111,24 +112,79 @@ impl Default for Config {
     }
 }
 
+/// Replace a complete file, leaving its previous contents in place on error.
+/// Check the bytes again after flushing the temporary file to catch edits made
+/// while preparing this update, including edits to fields we don't understand.
+pub fn replace(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ID: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("acidrain-{}-{}.tmp", std::process::id(), ID.fetch_add(1, Ordering::Relaxed)));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        if read_optional(path)?.as_deref() != expected {
+            return Err(io::Error::other("file changed during update"));
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn report(message: impl std::fmt::Display) {
+    let _ = std::fs::write(dir().join("acidrain.log"), format!("{message}\n"));
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         dir().join("config.json")
     }
-    pub fn load() -> Config {
-        match std::fs::read(Self::path()) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-            Err(_) => {
-                let c = Config::default();
-                c.save();
-                c
+    pub fn read() -> io::Result<Self> {
+        let b = std::fs::read(Self::path())?;
+        Ok(serde_json::from_slice(&b)?)
+    }
+    pub fn init() -> io::Result<Self> {
+        match Self::read() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let c = Self::default();
+                replace(&Self::path(), None, &serde_json::to_vec_pretty(&c)?)?;
+                Ok(c)
             }
+            other => other,
         }
     }
-    pub fn save(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), s);
+    pub fn load() -> Self {
+        Self::init().unwrap_or_else(|e| {
+            report(format!("Could not load config.json ({e}). Settings will remain read-only until fixed."));
+            Self::default()
+        })
+    }
+    pub fn update(&self, changes: serde_json::Value) -> io::Result<()> {
+        self.update_file(&Self::path(), changes)
+    }
+    fn update_file(&self, path: &Path, changes: serde_json::Value) -> io::Result<()> {
+        let before = std::fs::read(path)?;
+        if serde_json::from_slice::<Self>(&before)? != *self {
+            return Err(io::Error::other("config.json changed, reload before saving"));
         }
+        let mut doc: serde_json::Value = serde_json::from_slice(&before)?;
+        let object = doc.as_object_mut().ok_or_else(|| io::Error::other("expected a config object"))?;
+        for (k, v) in changes.as_object().expect("internal settings patch") {
+            object.insert(k.clone(), v.clone());
+        }
+        replace(path, Some(&before), &serde_json::to_vec_pretty(&doc)?)
     }
     pub fn color(s: &str) -> u32 {
         0xFF000000 | u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0xFFFFFF) & 0xFFFFFF
@@ -174,6 +230,23 @@ pub fn parse_time(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saving_preserves_invalid_stale_and_unknown_settings() {
+        use serde_json::json;
+        let p = std::env::temp_dir().join(format!("acidrain-test-{}-config.json", std::process::id()));
+        let patch = json!({"primary":"#112233"});
+        for data in [r#"{"twitch":"demo","#, r#"{"twitch":"new"}"#] {
+            std::fs::write(&p, data).unwrap();
+            assert!(Config::default().update_file(&p, patch.clone()).is_err());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), data);
+        }
+        std::fs::write(&p, r#"{"future":42}"#).unwrap();
+        Config::default().update_file(&p, patch).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(doc, json!({"future":42,"primary":"#112233"}));
+        assert!(replace(&p, None, b"{}").is_err());
+        std::fs::remove_file(p).unwrap();
+    }
     #[test]
     fn times() {
         assert_eq!(parse_time("1970-01-02T00:00:00Z"), Some(86400.));

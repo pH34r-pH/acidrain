@@ -81,7 +81,7 @@ pub struct City {
     s: f32,
     ox: f32,
     base: Dib,
-    strip: Dib,
+    strip: std::cell::RefCell<Dib>,
     /// one bit per pixel: a monument stands here
     solid: Vec<u64>,
     lamps: Vec<Lamp>,
@@ -203,12 +203,38 @@ fn lay_out(home: (f32, f32)) -> Map {
 
 impl City {
     /// `quiet` lists where text will sit, in design units. The scene falls into shadow there.
-    pub fn new(side: usize, w: i32, h: i32, c: Colors, home: (f32, f32), quiet: &[[f32; 4]]) -> windows::core::Result<City> {
-        let plates = Plates::load(side, w, h);
+    pub fn new(side: usize, w: i32, h: i32, c: Colors, home: (f32, f32), quiet: &[[f32; 4]], bare: bool) -> windows::core::Result<City> {
+        let plates = if bare { None } else { Plates::load(side, w, h) };
         // A painting is laid out for one place, so it brings its own.
         let map = lay_out(plates.as_ref().and_then(|p| p.home).unwrap_or(home));
         let s = h as f32 / 1440.;
         let ox = side as f32 * 2560.;
+        // Both renders need the routes. Only the generated skyline needs the
+        // supersampled monuments, reflections, ownership map and bloom.
+        let mut roads = vec![];
+        for t in &map.sites {
+            let hub = NATIONS[t.nation].hub;
+            let mut path = vec![(HOME.0 - 330., HOME.1 - 40.)];
+            path.extend(map.places[hub].path.iter().filter(|p| p.0 != hub && map.places[p.0].ms > 0.5).map(|p| map.hubs[p.0]));
+            path.push((t.x, t.y + 14.));
+            let mut pts = vec![];
+            for p in path.windows(2) {
+                let ((x0, y0), (x1, y1)) = (p[0], p[1]);
+                let n = ((x1 - x0).hypot(y1 - y0) / 3.).max(2.) as usize;
+                for i in 0..n {
+                    let k = i as f32 / n as f32;
+                    let y = y0 + (y1 - y0) * (1. - (1. - k).powi(2)); // level out toward the horizon
+                    pts.push(((x0 + (x1 - x0) * k - ox) * s, y * s, ((y - 700.) / 560.).clamp(0.25, 1.)));
+                }
+            }
+            if pts.iter().any(|p| p.0 > 0. && p.0 < w as f32) {
+                roads.push(Road { nation: t.nation, pts });
+            }
+        }
+        let mut base = Dib::new(w, h)?;
+        if let Some(p) = plates {
+            return City::painted(p, (w, h, s, ox), c, &map, roads, base, quiet);
+        }
         let theme = rgb(c.primary);
         let hue = |n: usize, i: usize| {
             let v = NATIONS[n].hues;
@@ -258,25 +284,10 @@ impl City {
         let mut solid = vec![0u64; n / 64 + 1];
         own.iter().enumerate().filter(|o| *o.1 != 0).for_each(|(i, _)| solid[i / 64] |= 1 << (i % 64));
 
-        // Roads and cables
+        // Draw cables on the generated background only.
         let ours = rgb(c.secondary);
-        let mut roads = vec![];
-        for t in &map.sites {
-            let hub = NATIONS[t.nation].hub;
-            let mut path = vec![(HOME.0 - 330., HOME.1 - 40.)];
-            path.extend(map.places[hub].path.iter().filter(|p| p.0 != hub && map.places[p.0].ms > 0.5).map(|p| map.hubs[p.0]));
-            path.push((t.x, t.y + 14.));
-            let mut pts = vec![];
-            for p in path.windows(2) {
-                let ((x0, y0), (x1, y1)) = (p[0], p[1]);
-                let n = ((x1 - x0).hypot(y1 - y0) / 3.).max(2.) as usize;
-                for i in 0..n {
-                    let k = i as f32 / n as f32;
-                    let y = y0 + (y1 - y0) * (1. - (1. - k).powi(2)); // level out toward the horizon
-                    pts.push(((x0 + (x1 - x0) * k - ox) * s, y * s, ((y - 700.) / 560.).clamp(0.25, 1.)));
-                }
-            }
-            for (x, y, k) in &pts {
+        for road in &roads {
+            for (x, y, k) in &road.pts {
                 for dx in 0..(3. * s).ceil() as i32 {
                     let (xi, yi) = (*x as i32 + dx, *y as i32);
                     if xi >= 0 && xi < w && yi >= 0 && yi < h && own[(yi * w + xi) as usize] == 0 {
@@ -285,16 +296,8 @@ impl City {
                     }
                 }
             }
-            if pts.iter().any(|p| p.0 > 0. && p.0 < w as f32) {
-                roads.push(Road { nation: t.nation, pts });
-            }
         }
-
         bloom(&mut lit, w as usize, h as usize, s);
-        let mut base = Dib::new(w, h)?;
-        if let Some(p) = plates {
-            return City::painted(p, (w, h, s, ox), c, &map, roads, base, quiet);
-        }
         base.px().iter_mut().zip(&lit).enumerate().for_each(|(i, (q, v))| {
             // Noise of less than one step keeps dark gradients from banding.
             let j = ((hash(i as u32) & 255) as f32 / 255. - 0.5) / 255.;
@@ -326,10 +329,10 @@ impl City {
             }
         }
         let slab_tiles = slab_cover(&slabs, w, h);
-        let mut city = City { w, h, s, ox, base, strip: Dib::new(w, TILE)?, solid, lamps, nations: vec![], painted: false, slabs, slab_tiles, quiet: quiet.to_vec(), roads, packets: vec![], rain: vec![], colors: c, t: 0., frame: 0, next_lamp: 0, seed, now: Flow::default(), run: [0.; 4] };
+        let mut city = City { w, h, s, ox, base, strip: Dib::new(w, TILE)?.into(), solid, lamps, nations: vec![], painted: false, slabs, slab_tiles, quiet: quiet.to_vec(), roads, packets: vec![], rain: vec![], colors: c, t: 0., frame: 0, next_lamp: 0, seed, now: Flow::default(), run: [0.; 4] };
         city.nations = mine.iter().map(|t| t.nation as u8).collect();
         let all = city.lamps.len();
-        city.light(all, &mut vec![]);
+        city.light(all, &mut []);
         Ok(city)
     }
 
@@ -361,7 +364,7 @@ impl City {
             let b = grade(bright[i]).map(|v| v * k);
             let d: [f32; 3] = std::array::from_fn(|k| (b[k] - a[k]).max(0.));
             if d[0] > 0.05 && d[0] >= d[2] {
-                let cell = (hash((x / (7. * s) as i32) as u32 * 7919 ^ (y / (9. * s) as i32) as u32 * 104729) & 255) as u8;
+                let cell = (hash(((x / (7. * s).max(1.) as i32) as u32 * 7919) ^ ((y / (9. * s).max(1.) as i32) as u32 * 104729)) & 255) as u8;
                 let byte = |v: [f32; 3]| v.map(|v| (v * 255.) as u8);
                 lamps.push(Lamp { at: i as u32, nation: owner[x as usize] as u8, when: cell, dark: byte(a), glow: byte(d) });
             }
@@ -385,13 +388,13 @@ impl City {
         }).collect();
         let slab_tiles = slab_cover(&slabs, w, h);
         let seen = lamps.len();
-        let mut city = City { w, h, s, ox, base, strip: Dib::new(w, TILE)?, solid, lamps, nations: map.sites.iter().map(|t| t.nation as u8).collect(), painted: true, slabs, slab_tiles, quiet: quiet.to_vec(), roads, packets: vec![], rain: vec![], colors: c, t: 0., frame: 0, next_lamp: 0, seed, now: Flow::default(), run: [0.; 4] };
-        city.light(seen, &mut vec![]);
+        let mut city = City { w, h, s, ox, base, strip: Dib::new(w, TILE)?.into(), solid, lamps, nations: map.sites.iter().map(|t| t.nation as u8).collect(), painted: true, slabs, slab_tiles, quiet: quiet.to_vec(), roads, packets: vec![], rain: vec![], colors: c, t: 0., frame: 0, next_lamp: 0, seed, now: Flow::default(), run: [0.; 4] };
+        city.light(seen, &mut []);
         Ok(city)
     }
 
     /// Brings the next `n` office windows up to date with the hour, in turn.
-    fn light(&mut self, n: usize, dirty: &mut Vec<bool>) {
+    fn light(&mut self, n: usize, dirty: &mut [bool]) {
         if self.lamps.is_empty() {
             return;
         }
@@ -528,7 +531,7 @@ impl City {
         }
 
         let sc = rgb(self.colors.secondary);
-        let mut strip = std::mem::replace(&mut self.strip, Dib::new(1, 1).expect("small bitmap"));
+        let mut strip = self.strip.borrow_mut();
         let inside = |x: i32, y: i32| skip.iter().any(|r| x >= r.x && y >= r.y && x + TILE <= r.x + r.w && y + TILE <= r.y + r.h);
         for ty in 0..(h + TILE - 1) / TILE {
             let (y0, bh) = (ty * TILE, TILE.min(h - ty * TILE));
@@ -571,7 +574,6 @@ impl City {
                 strip.blit(dc, x0, y0, x1 - x0, bh, x0, 0);
             }
         }
-        self.strip = strip;
     }
 
     /// The painted rig, brought to life with light alone. Everything also shows in the water in front of it.
@@ -780,6 +782,7 @@ struct Canvas<'a> {
 }
 impl Canvas<'_> {
     /// Adds light. `a` gives strength from top (0) to bottom (1). Edges are blended, so slow motion stays smooth.
+    #[expect(clippy::too_many_arguments, reason = "pixel drawing primitive with explicit bounds and blend parameters")]
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, a: impl Fn(f32) -> f32, c: [f32; 3], behind: bool) {
         let (xa, xb) = ((x.floor() as i32).max(self.x.0), ((x + w).ceil() as i32).min(self.x.1));
         let (ya, yb) = ((y.floor() as i32).max(self.y.0), ((y + h).ceil() as i32).min(self.y.1));

@@ -35,9 +35,16 @@ pub struct Meter {
     pub tokens: Vec<f64>,
 }
 impl Meter {
-    /// The longest allowance still running. It is the one to plan around.
+    /// Show the earliest projected exhaustion first, then the longest
+    /// allowance. Keep the other live windows visible alongside it.
     pub fn main(&self, now: f64) -> Option<&Window> {
-        self.windows.iter().filter(|w| w.resets_at > now).max_by(|a, b| a.hours.total_cmp(&b.hours))
+        let dry = |w: &Window| {
+            let rate = pace(&w.seen, w.resets_at - w.hours * 3600., now).unwrap_or(0.);
+            let t = if w.used >= 99.5 { now } else if rate > 0. { now + (100. - w.used) * 3600. / rate } else { f64::INFINITY };
+            if t < w.resets_at { t } else { f64::INFINITY }
+        };
+        self.windows.iter().filter(|w| w.resets_at > now)
+            .min_by(|a, b| dry(a).total_cmp(&dry(b)).then_with(|| b.hours.total_cmp(&a.hours)).then_with(|| b.used.total_cmp(&a.used)))
     }
 }
 /// A limit that refills, such as a 5-hour or weekly allowance.
@@ -136,8 +143,10 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
         let need = left / h.max(0.05);
         let (head, warn) = if left <= 0. {
             ("dry".into(), false)
-        } else if unused < 1. {
+        } else if p > 0. && left / p <= h {
             (format!("dry {}", clock(now + left / p * 3600., off)), false)
+        } else if unused < 1. {
+            ("on target".into(), false)
         } else {
             (format!("{unused:.0}% unused"), true)
         };
@@ -314,12 +323,71 @@ fn walk(d: &Path, newer: f64, out: &mut Vec<PathBuf>) {
         }
     }
 }
-/// The window, and when it was last read.
-fn codex(old: Option<&Window>, now: f64) -> Option<(Window, f64)> {
+#[derive(Default)]
+struct CodexLimits {
+    // Duration identifies the allowance even when primary and secondary swap.
+    samples: HashMap<u32, Vec<(f64, f64, f64)>>,
+}
+
+impl CodexLimits {
+    fn add(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        let l = &v["payload"]["rate_limits"];
+        if l["limit_id"].as_str().unwrap_or("codex") != "codex" {
+            return;
+        }
+        let Some(at) = v["timestamp"].as_str().and_then(cfg::parse_time) else { return };
+        for p in [&l["primary"], &l["secondary"]] {
+            if let (Some(u), Some(r), Some(minutes)) = (p["used_percent"].as_f64(), p["resets_at"].as_f64(), p["window_minutes"].as_f64()) {
+                if minutes > 0. {
+                    self.samples.entry(minutes as u32).or_default().push((at, u.clamp(0., 100.), r));
+                }
+            }
+        }
+    }
+    fn finish(mut self, old: Option<&Meter>, now: f64) -> (Vec<Window>, f64) {
+        if let Some(m) = old {
+            for w in &m.windows {
+                let pts = self.samples.entry((w.hours * 60.).round() as u32).or_default();
+                pts.extend(w.seen.iter().map(|&(at, used)| (at, used, w.resets_at)));
+                if w.seen.is_empty() {
+                    pts.push((m.at, w.used, w.resets_at));
+                }
+            }
+        }
+        let mut windows = vec![];
+        let mut at = f64::INFINITY;
+        for (minutes, mut pts) in self.samples {
+            pts.sort_by(|a,b| a.0.total_cmp(&b.0).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.1.total_cmp(&b.1)));
+            let Some(&(last, used, resets_at)) = pts.last() else { continue };
+            if resets_at <= now || minutes == 0 {
+                continue;
+            }
+            let hours = minutes as f64 / 60.;
+            let name = match minutes {
+                10080 => "week".into(),
+                n if n % 60 == 0 => format!("{} hour", n / 60),
+                n => format!("{n} min"),
+            };
+            let mut seen: Vec<(f64, f64)> = vec![];
+            for (t, u, r) in pts {
+                // Some logs round the same deadline differently by a second.
+                if (r - resets_at).abs() <= 2. && seen.last().is_none_or(|p| p.1 != u) {
+                    seen.push((t, u));
+                }
+            }
+            at = at.min(last);
+            windows.push(Window { name, hours, used, resets_at, seen });
+        }
+        windows.sort_by(|a,b| b.hours.total_cmp(&a.hours));
+        (windows, if at.is_finite() { at } else { 0. })
+    }
+}
+
+fn codex(old: Option<&Meter>, now: f64) -> (Vec<Window>, f64) {
     let mut files = vec![];
     walk(&cfg::home().join(".codex/sessions"), now - 86400., &mut files);
-    // Keep earlier readings: a busy session's tail may no longer reach back to them.
-    let mut pts: Vec<(f64, f64, f64, f64)> = old.iter().flat_map(|w| w.seen.iter().map(|p| (p.0, p.1, w.resets_at, w.hours))).collect();
+    let mut limits = CodexLimits::default();
     for f in files {
         let Ok(mut fh) = std::fs::File::open(&f) else { continue };
         let len = fh.metadata().map_or(0, |m| m.len());
@@ -327,27 +395,10 @@ fn codex(old: Option<&Window>, now: f64) -> Option<(Window, f64)> {
         let mut b = vec![];
         let _ = fh.take(9 << 20).read_to_end(&mut b);
         for line in String::from_utf8_lossy(&b).lines().filter(|l| l.contains("\"rate_limits\"")) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-            let l = &v["payload"]["rate_limits"];
-            if l["limit_id"].as_str().unwrap_or("codex") != "codex" {
-                continue;
-            }
-            let p = &l["primary"];
-            if let (Some(t), Some(u), Some(r), Some(w)) = (v["timestamp"].as_str().and_then(cfg::parse_time), p["used_percent"].as_f64(), p["resets_at"].as_f64(), p["window_minutes"].as_f64()) {
-                pts.push((t, u, r, w / 60.));
-            }
+            limits.add(line);
         }
     }
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let last = pts.last().copied()?;
-    let mut keep: Vec<(f64, f64)> = vec![];
-    for p in pts.iter().filter(|p| (p.2 - last.2).abs() < 3600.) {
-        match keep.last() {
-            Some(k) if p.1 <= k.1 => {}
-            _ => keep.push((p.0, p.1)),
-        }
-    }
-    Some((Window { name: "week".into(), used: last.1, resets_at: last.2, hours: last.3, seen: keep }, last.0))
+    limits.finish(old, now)
 }
 
 /// Claude Code keeps its last reading of the plan's limits in its settings file.
@@ -407,21 +458,37 @@ fn drop_ins(c: &Config, today: i64, now: f64) -> Vec<Meter> {
 }
 /// What a command prints, or nothing after 30 seconds.
 fn output(cmd: &[String]) -> Option<Vec<u8>> {
-        let (exe, args) = cmd.split_first()?;
-        let mut child = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).creation_flags(0x08000000).spawn().ok()?;
-        let mut out = child.stdout.take()?;
-        let read = std::thread::spawn(move || {
-            let mut b = vec![];
-            out.read_to_end(&mut b).ok().map(|_| b)
-        });
-        for _ in 0..300 {
-            if child.try_wait().ok()?.is_some() {
-                return read.join().ok()?;
+    timed_output(cmd, std::time::Duration::from_secs(30))
+}
+
+fn timed_output(cmd: &[String], timeout: std::time::Duration) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let (exe, args) = cmd.split_first()?;
+    let mut child = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).creation_flags(0x08000000).spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = tx.send(out.read_to_end(&mut b).map(|_| b));
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                // A descendant can still own the pipe after the command exits.
+                return rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?.ok();
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
-        let _ = child.kill(); // a stuck command must not stop the others
-        None
+    }
 }
 /// Quota from Google's own `agy usage`. It asks Google, so it runs at most every 15 minutes.
 fn antigravity(old: Option<&Meter>, now: f64) -> Option<Meter> {
@@ -474,8 +541,8 @@ fn merge(all: &mut Vec<Meter>, mut m: Meter, old: &[Meter], now: f64) {
 }
 
 fn gh(args: &[&str]) -> Option<serde_json::Value> {
-    let o = std::process::Command::new("gh").args(args).creation_flags(0x08000000).output().ok()?;
-    o.status.success().then(|| serde_json::from_slice(&o.stdout).ok()).flatten()
+    let cmd: Vec<String> = std::iter::once("gh").chain(args.iter().copied()).map(String::from).collect();
+    serde_json::from_slice(&timed_output(&cmd, std::time::Duration::from_secs(15))?).ok()
 }
 fn github(now: f64, today: i64) -> Option<Git> {
     let day = |n: i64| {
@@ -510,6 +577,16 @@ fn github(now: f64, today: i64) -> Option<Git> {
 }
 
 pub fn collect() {
+    // This entry point runs only in the short-lived --collect process.
+    // Hold the named event until process exit, including across app restarts.
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateEventW;
+    unsafe {
+        let Ok(_lock) = CreateEventW(None, true, false, windows::core::w!("Local\\acidrain-collect")) else { return };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
     let (now, off) = (cfg::now(), utc_offset());
     let today = (now as i64 + off).div_euclid(86400);
     let mut p = Plan::load();
@@ -525,10 +602,7 @@ pub fn collect() {
         };
         let mut m = Meter { id: id.into(), name: name.into(), nation: nation.into(), usd, tokens, ..Default::default() };
         if id == "codex" {
-            if let Some((w, at)) = codex(was.and_then(|m| m.windows.first()), now) {
-                m.windows.push(w);
-                m.at = at;
-            }
+            (m.windows, m.at) = codex(was, now);
         } else if let Some(x) = match id {
             "claude" => claude(),
             "antigravity" => antigravity(was, now),
@@ -567,6 +641,44 @@ pub fn collect() {
 mod tests {
     use super::*;
     const H: f64 = 3600.;
+    #[test]
+    fn both_codex_windows_keep_separate_history() {
+        let mut limits = CodexLimits::default();
+        limits.add(r#"{"timestamp":"1970-01-01T01:00:00Z","payload":{"rate_limits":{
+            "primary":{"used_percent":22,"window_minutes":300,"resets_at":18000},
+            "secondary":{"used_percent":93,"window_minutes":10080,"resets_at":604800}
+        }}}"#);
+        let (windows, at) = limits.finish(None, H);
+        assert_eq!(at,H);
+        assert_eq!((windows[0].name.as_str(),windows[1].name.as_str()),("week","5 hour"));
+        assert_eq!((windows[0].used,windows[1].used),(93.,22.));
+        let old = Meter { windows, at, ..Default::default() };
+        let mut limits = CodexLimits::default();
+        limits.add(r#"{"timestamp":"1970-01-01T06:00:00Z","payload":{"rate_limits":{
+            "secondary":{"used_percent":1,"window_minutes":300,"resets_at":36000},
+            "primary":{"used_percent":95,"window_minutes":10080,"resets_at":604800}
+        }}}"#);
+        let (w,_) = limits.finish(Some(&old), 6.*H);
+        assert_eq!(w[0].seen, [(H,93.), (6.*H,95.)]);
+        assert_eq!(w[1].seen, [(6.*H,1.)]);
+        assert_eq!(old.main(H).unwrap().name,"week");
+        let mut busy = old;
+        busy.windows[1].used = 99.;
+        busy.windows[1].seen = vec![(H,99.)];
+        assert_eq!(busy.main(H).unwrap().name,"5 hour");
+    }
+    #[test]
+    fn zero_pace_has_no_dry_time() {
+        let a = advise(99.3, Some(0.), 168.*H, Some(27.*H), 24.*H, 0);
+        assert_eq!(a.head, "on target");
+    }
+    #[test]
+    fn sleeping_command_is_bounded() {
+        let start = std::time::Instant::now();
+        let cmd = ["powershell.exe","-NoProfile","-Command","Start-Sleep -Seconds 30"].map(String::from);
+        assert!(timed_output(&cmd, std::time::Duration::from_millis(300)).is_none());
+        assert!(start.elapsed().as_secs() < 10);
+    }
     #[test]
     fn burn_mode_wants_everything_used() {
         // 42% used, 14 hours to an extra reset, so 4.1%/h is needed.

@@ -56,6 +56,8 @@ struct View {
 struct Screen {
     side: usize,
     rect: RECT,
+    work: RECT,
+    spectrum: Option<Dib>,
     scale: f32,
     win: HWND,
     wall: Option<City>,
@@ -81,14 +83,14 @@ impl Screen {
         let f = |v: f32| (v * self.scale).round() as i32;
         Px { x: f(r[0]), y: f(r[1]), w: f(r[2]), h: f(r[3]) }
     }
-    /// Builds the city for this monitor. Needed again when colors, fonts or home change.
-    fn build(&mut self, k: &Skin, c: &Config) -> Result<()> {
+    /// Builds the city only when its geometry or colors change.
+    fn build(&mut self, k: &Skin, c: &Config, bare: bool) -> Result<()> {
         let (w, h) = (self.rect.right - self.rect.left, self.rect.bottom - self.rect.top);
         let colors = Colors { primary: k.primary, secondary: k.secondary, warning: k.warning, house: c.house_colors.clamp(0., 1.) };
         // Chat comes and goes, so it brings its own shade.
-        let quiet: Vec<[f32; 4]> = scene::panels(self.side).iter().filter(|p| p.0 != Id::Chat).map(|p| p.1).collect();
+        let quiet: Vec<_> = self.views.iter().filter(|v| v.id != Id::Chat).map(|v| v.at).collect();
         self.wall = None; // free the old one first
-        self.wall = Some(City::new(self.side, w, h, colors, c.home, &quiet)?);
+        self.wall = Some(City::new(self.side, w, h, colors, c.home, &quiet, bare)?);
         Ok(())
     }
     fn clip_panels(&self, dc: HDC) {
@@ -138,15 +140,15 @@ impl Screen {
             if rec.ops == v.ops {
                 continue;
             }
-            v.ops = rec.ops;
             let r = self.px(self.views[i].at);
             let mut d = Dib::new(r.w, r.h)?;
             if let Some(w) = &self.wall {
                 w.tint(&mut d, r);
             }
-            let v = &self.views[i];
-            ink.draw(&d, (v.at[0], v.at[1]), self.scale, &v.ops)?;
+            let v = &mut self.views[i];
+            ink.draw(&d, (v.at[0], v.at[1]), self.scale, &rec.ops)?;
             d.blit(dc, r.x, r.y, r.w, r.h, 0, 0);
+            v.ops = rec.ops;
         }
         Ok(())
     }
@@ -154,7 +156,11 @@ impl Screen {
     fn paint_bars(&mut self, dc: HDC, level: &[f32], c: &Skin) -> Result<()> {
         let a = self.px(scene::EQ);
         let pitch = a.w as f32 / BARS as f32;
-        let bw = (pitch * 0.38) as i32;
+        let bw = ((pitch * 0.38) as i32).max(1);
+        if self.spectrum.as_ref().is_none_or(|d| (d.w, d.h) != (bw, a.h)) {
+            self.spectrum = Some(Dib::new(bw, a.h)?);
+        }
+        let d = self.spectrum.as_mut().unwrap();
         for i in 0..BARS {
             let k = if self.side == 0 { BARS - 1 - i } else { i };
             let h = 4 + (level[k] * (a.h - 4) as f32) as i32;
@@ -163,9 +169,8 @@ impl Screen {
             }
             self.bars[i] = h;
             let r = Px { x: a.x + (i as f32 * pitch) as i32, y: a.y, w: bw, h: a.h };
-            let mut d = Dib::new(r.w, r.h)?;
             if let Some(w) = &self.wall {
-                w.tint(&mut d, r);
+                w.tint(d, r);
             }
             // Light rising off the water: a bright crest over a fading column
             let glow = rgb(c.secondary);
@@ -192,13 +197,39 @@ fn monitors() -> Vec<RECT> {
     v.sort_by_key(|r| r.left);
     v
 }
-fn screens() -> Vec<Screen> {
-    let m = monitors();
+fn work_area(rect: RECT) -> RECT {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            rect
+        }
+    }
+}
+
+fn panel_rect([x,y,w,h]: [f32;4], monitor: RECT, work: RECT, scale: f32) -> [f32;4] {
+    let left = (work.left - monitor.left) as f32 / scale;
+    let top = (work.top - monitor.top) as f32 / scale;
+    let right = (work.right - monitor.left) as f32 / scale;
+    let bottom = (work.bottom - monitor.top) as f32 / scale;
+    let x = if x == 0. { left } else { right - (2560. - x) };
+    let (y,h) = if h == 1440. { (top, bottom - top) }
+        else if y + h == 1440. { (bottom - h, h) } else { (top + y, h) };
+    [x, y, w, h]
+}
+
+fn screens(pair: bool) -> Vec<Screen> {
+    let m = if pair { vec![RECT { right: 2560, bottom: 1440, ..Default::default() }; 2] } else { monitors() };
     let one = m.len() == 1;
     let make = |(i, r): (usize, &RECT)| {
         let side = if one { 1 } else { i % 2 };
-        let views = scene::panels(side).iter().map(|(id, at)| View { id: *id, at: *at, ops: vec![], zones: vec![] }).collect();
-        Screen { side, rect: *r, scale: (r.bottom - r.top) as f32 / 1440., win: HWND::default(), wall: None, views, bars: [-1; BARS], covered: false, game: false }
+        let work = if pair { *r } else { work_area(*r) };
+        let scale = (r.bottom - r.top) as f32 / 1440.;
+        let views = scene::panels(side).iter().map(|(id, at)| View {
+            id: *id, at: panel_rect(*at, *r, work, scale), ops: vec![], zones: vec![],
+        }).collect();
+        Screen { side, rect: *r, work, spectrum: None, scale, win: HWND::default(), wall: None, views, bars: [-1; BARS], covered: false, game: false }
     };
     m.iter().enumerate().map(make).collect()
 }
@@ -278,9 +309,7 @@ fn find_covered(list: &mut [Screen]) {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
         for s in list {
-            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromRect(&s.rect, MONITOR_DEFAULTTONEAREST), &mut mi);
-            let w = mi.rcWork;
+            let w = s.work;
             // Explorer's own desktop windows span every monitor, so skip anything larger than one.
             let one = |r: &RECT| r.right - r.left <= (s.rect.right - s.rect.left) + 40;
             let over = |w: RECT| v.iter().any(|r| one(r) && r.left <= w.left && r.top <= w.top && r.right >= w.right && r.bottom >= w.bottom);
@@ -321,7 +350,7 @@ fn hover(list: &[Screen]) -> Option<Action> {
     }
 }
 fn open(what: &str) {
-    let t = if what.starts_with("https://") { what.into() } else { format!("shell:AppsFolder\\{what}") };
+    let t = if what.starts_with("https://") || Path::new(what).is_absolute() { what.into() } else { format!("shell:AppsFolder\\{what}") };
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(t), None, None, SW_SHOWNORMAL);
     }
@@ -361,11 +390,17 @@ fn collect_later() {
     }
 }
 
-/// Stills of the real scene with demo audio and chat. Touches nothing on the desktop.
-/// `bare` leaves out panels and readings, which is the block-out the painted plates are made from.
-fn shot(dir: &Path, fake: bool, frames: usize, bare: bool) -> Result<()> {
+fn io_error(e: std::io::Error) -> Error {
+    Error::new(E_FAIL, e.to_string())
+}
+
+/// Render offscreen. The optional pair is independent of the host display layout.
+fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(io_error)?;
     let (c, p, h, s) = if fake {
         demo::world()
+    } else if bare {
+        (Config::load(), Plan::default(), Hist::default(), Stats::default())
     } else {
         let mut s = Stats::new();
         for _ in 0..8 {
@@ -377,7 +412,12 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool) -> Result<()> {
     let ink = ink_of(&c)?;
     let mut l = live::State { obs: true, scene: "Demo scene".into(), mic_muted: Some(false), ..Default::default() };
     let k = Skin::of(&c);
+    let mut list = screens(pair);
+    if list.is_empty() {
+        return Err(Error::new(E_FAIL, "No monitors to render"));
+    }
     for (name, streaming) in [("", false), ("-live", true)] {
+        if bare && streaming { break; }
         l.streaming = streaming;
         if streaming {
             l.chat_joined = true;
@@ -385,26 +425,26 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool) -> Result<()> {
             l.frames = 261_600;
             l.chat = [("demo_one", "demo message, short"), ("demo_two", "a longer demo message that has to wrap onto a second line to prove that wrapping works"), ("demo_three", "gg")].map(|(a, b)| (a.to_string(), b.to_string())).into();
         }
-        for (i, sc) in screens().iter_mut().enumerate() {
-            sc.build(&k, &c)?;
+        for (i, sc) in list.iter_mut().enumerate() {
+            sc.build(&k, &c, bare)?;
             let mut out = Dib::new(sc.rect.right - sc.rect.left, sc.rect.bottom - sc.rect.top)?;
             sc.paint_wall(out.dc);
             if bare {
                 let idle = Flow { threads: vec![1.; 24], gpus: vec![(0., 1.); 2], ..Default::default() };
                 (0..40).for_each(|_| sc.animate(out.dc, &idle, 0.1, 0.));
-                out.save_bmp(&dir.join(format!("block-{i}{name}.bmp"))).ok();
+                out.save_bmp(&dir.join(format!("block-{i}{name}.bmp"))).map_err(io_error)?;
                 continue;
             }
-            let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false };
+            let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false };
             sc.paint_panels(out.dc, &ink, &world)?;
             let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..24).map(|i| 0.1 + 0.7 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![(0.18, 0.2), (0.74, 0.77)], memory: 0.61, low_memory: false, hot: [false; 3], links: [("OpenAI", 6), ("Anthropic", 4), ("Microsoft", 3)].into() };
             (0..90).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
             let demo: Vec<f32> = (0..BARS).map(|i| ((-(i as f32) / 18.).exp() * (0.65 + 0.35 * (i as f32 * 1.7).sin()) + 0.06).clamp(0., 1.)).collect();
             sc.paint_bars(out.dc, &demo, &k)?;
-            out.save_bmp(&dir.join(format!("wall-{i}{name}.bmp"))).ok();
+            out.save_bmp(&dir.join(format!("wall-{i}{name}.bmp"))).map_err(io_error)?;
             for n in 0..if streaming { 0 } else { frames } {
                 sc.animate(out.dc, &busy, 1. / 15., c.motion);
-                out.save_bmp(&dir.join(format!("frame-{i}-{n:03}.bmp"))).ok();
+                out.save_bmp(&dir.join(format!("frame-{i}-{n:03}.bmp"))).map_err(io_error)?;
             }
         }
     }
@@ -434,7 +474,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         let (mut c_time, mut p_time) = (mtime(&Config::path()), mtime(&Plan::path()));
         let start = Instant::now();
         let (mut next, mut next_collect) = (start, start);
-        let (mut beat, mut armed, mut f) = (0u64, None::<Instant>, Flow::default());
+        let (mut beat, mut confirm, mut f) = (0u64, live::Confirmation::default(), Flow::default());
+        let mut statistics = false;
         let mut last_frame = Instant::now();
         loop {
             let mut change = None;
@@ -449,7 +490,6 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 DispatchMessageW(&m);
             }
             let now = Instant::now();
-            armed = armed.filter(|t| now - *t < Duration::from_secs(4));
 
             // Reading the button state each pass also clears clicks made elsewhere.
             let main_button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 { VK_LBUTTON } else { VK_RBUTTON };
@@ -461,40 +501,55 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 match a {
                     Action::Preset(i) => change = Some(*i),
                     Action::Open(w) => open(w),
-                    // Going live is public, so it takes two clicks.
-                    Action::Stream if armed.take().is_some() => {
-                        let on = shared.lock().unwrap().streaming;
-                        let _ = tell.send(if on { live::Cmd::Stop } else { live::Cmd::Start });
+                    Action::Statistics => statistics = !statistics,
+                    Action::Stream(intent) => {
+                        if let Some(cmd) = confirm.click(*intent, &shared.lock().unwrap(), now) {
+                            let _ = tell.send(cmd);
+                        }
                     }
-                    Action::Stream => armed = Some(now),
                 }
             }
-            if let Some(x) = change.and_then(|i| c.presets.get(i)).cloned() {
-                [c.primary, c.secondary, c.warning] = x;
-                c.save();
+            if let Some([primary, secondary, warning]) = change.and_then(|i| c.presets.get(i)) {
+                let patch = serde_json::json!({"primary":primary,"secondary":secondary,"warning":warning});
+                match c.update(patch) {
+                    Ok(()) => { c_time = None; redraw = true; }
+                    Err(e) => cfg::report(format!("Palette change skipped ({e})")),
+                }
             }
 
             let gone = list.is_empty() || list.iter().any(|s| !IsWindow(Some(s.win)).as_bool());
             let repaint = REPAINT.take();
             if now >= next || gone || repaint || redraw {
                 let due = now >= next;
-                next = now + Duration::from_millis(1000);
+                if due { next = now + Duration::from_millis(1000); }
                 let mut fresh = repaint;
+                let mut rebuild = false;
                 let t = mtime(&Config::path());
                 if t != c_time {
                     c_time = t;
-                    let was = c.clone();
-                    c = Config::load();
-                    k = Skin::of(&c);
-                    ink = ink_of(&c)?;
-                    fresh = true;
-                    if c.style_windows {
-                        if (&c.primary, &c.secondary, &c.warning) != (&was.primary, &was.secondary, &was.warning) || !was.style_windows {
-                            skin::apply(&c);
+                    match Config::read() {
+                        Err(e) => cfg::report(format!("Keeping last valid config.json ({e})")),
+                        Ok(new) => {
+                            let was = std::mem::replace(&mut c, new);
+                            let colors = (&c.primary, &c.secondary, &c.warning) != (&was.primary, &was.secondary, &was.warning);
+                            rebuild = colors || c.house_colors != was.house_colors || c.home != was.home;
+                            k = Skin::of(&c);
+                            if c.twitch != was.twitch {
+                                shared.lock().unwrap().set_channel(&c.twitch);
+                            }
+                            if c.text_font != was.text_font || c.display_font != was.display_font {
+                                ink = ink_of(&c)?;
+                                fresh = true;
+                            }
+                            if c.style_windows {
+                                if colors || !was.style_windows {
+                                    if let Err(e) = skin::apply(&c, &was) { cfg::report(e); }
+                                }
+                                style(Some(&c));
+                            } else if was.style_windows {
+                                style(None);
+                            }
                         }
-                        style(Some(&c));
-                    } else if was.style_windows {
-                        style(None);
                     }
                 }
                 let t = mtime(&Plan::path());
@@ -506,10 +561,11 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     next_collect = now + Duration::from_secs(300);
                     collect_later();
                 }
-                if gone || (beat % 4 == 0 && monitors() != list.iter().map(|s| s.rect).collect::<Vec<_>>()) {
+                if gone || (beat % 4 == 0 && (monitors() != list.iter().map(|s| s.rect).collect::<Vec<_>>()
+                    || list.iter().any(|s| work_area(s.rect) != s.work))) {
                     // First run, Explorer restart or display change.
                     list.iter().for_each(|s| drop(DestroyWindow(s.win)));
-                    list = screens();
+                    list = screens(false);
                     if list.is_empty() || list.iter_mut().any(|s| attach(s).map_err(|e| log(&e)).is_err()) {
                         list.iter().for_each(|s| drop(DestroyWindow(s.win)));
                         list.clear();
@@ -519,7 +575,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         continue;
                     }
                     REPAINT.set(false);
-                    fresh = true;
+                    rebuild = true;
                 }
                 if !always {
                     find_covered(&mut list);
@@ -531,12 +587,14 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     h.add((cfg::now() / 60.) as u32, readings(&stats));
                     f = flow(&h, &stats);
                 }
-                if fresh {
+                if rebuild {
                     for s in &mut list {
-                        s.build(&k, &c)?;
+                        s.build(&k, &c, false)?;
                     }
+                    fresh = true;
                 }
                 let state = shared.lock().unwrap().clone();
+                let armed = confirm.armed(&state, now);
                 for s in &mut list {
                     if s.covered && !fresh {
                         continue;
@@ -545,7 +603,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     if fresh {
                         s.paint_wall(dc);
                     }
-                    let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: armed.is_some() };
+                    let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed, statistics };
                     let r = s.paint_panels(dc, &ink, &w);
                     ReleaseDC(Some(s.win), dc);
                     if let Err(e) = r {
@@ -617,20 +675,21 @@ fn main() {
         if has("--style") || has("--undo") {
             // Flips the setting. A running instance notices and styles or restores open windows.
             let on = has("--style");
-            let mut c = Config::load();
-            if on {
-                skin::apply(&c);
-            } else {
-                skin::undo();
+            let result = Config::init().and_then(|c| {
+                if on { skin::apply(&c, &c)?; } else { skin::undo(&c)?; }
+                c.update(serde_json::json!({"style_windows":on}))
+            });
+            if let Err(e) = result {
+                cfg::report(format!("Theme operation incomplete ({e})"));
+                std::process::exit(1);
             }
-            c.style_windows = on;
-            return c.save();
+            return;
         }
         let result = if let Some(i) = args.iter().position(|a| a == "--shot") {
             if let Some(t) = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|s| cfg::parse_time(s)) {
                 let _ = cfg::AT.set(t);
             }
-            shot(Path::new(args.get(i + 1).map_or(".", |s| s)), has("--demo"), if has("--frames") { 60 } else { 0 }, has("--bare"))
+            shot(Path::new(args.get(i + 1).map_or(".", |s| s)), has("--demo"), if has("--frames") { 60 } else { 0 }, has("--bare"), has("--pair"))
         } else {
             // One instance at a time: ask the old one to leave, then take its place.
             let Ok(quit) = CreateEventW(None, false, false, w!("Local\\acidrain-quit")) else { return };
@@ -645,11 +704,29 @@ fn main() {
                 return;
             }
             let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-            run(quit, has("--always"))
+            let result = run(quit, has("--always"));
+            if result.is_err() { style(None); }
+            result
         };
         if let Err(e) = result {
             log(&e);
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_panels_stay_inside_work_area() {
+        let display = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let work = RECT { left: -1880, top: 0, right: 0, bottom: 1020 };
+        for &(_, at) in scene::panels(0).iter().chain(scene::panels(1)) {
+            let [x,y,w,h] = panel_rect(at,display,work,0.75);
+            assert!(x * 0.75 >= 39.9 && (x+w)*0.75 <= 1920.1);
+            assert!(y >= 0. && (y+h)*0.75 <= 1020.1);
         }
     }
 }

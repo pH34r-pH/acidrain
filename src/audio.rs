@@ -75,7 +75,7 @@ impl Audio {
     /// Follows the default output device. Call every few seconds.
     pub fn follow(&mut self) {
         let now = device().map(|d| d.1).unwrap_or_default();
-        if self.tap.as_ref().map_or(true, |t| t.id != now) {
+        if self.tap.as_ref().is_none_or(|t| t.id != now) {
             self.stop();
             self.tap = Tap::open().ok();
         }

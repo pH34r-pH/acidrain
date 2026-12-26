@@ -76,7 +76,7 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
             ],
         );
     }
-    let gpu = |util, temp, watts, used| Gpu { name: "RTX 0000".into(), util, temp, watts, used, total: 12., ..Default::default() };
+    let gpu = |util, temp, watts, used| Gpu { name: "RTX 0000".into(), util, unavailable: false, temp, watts, used, total: 12., ..Default::default() };
     let mut s = Stats::default();
     s.cpu = 23.;
     s.cpu_temp = 56.;

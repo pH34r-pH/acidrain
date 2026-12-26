@@ -8,11 +8,15 @@ use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default, Clone)]
 pub struct State {
     pub obs: bool,
+    pub(crate) revision: u64,
+    pub(crate) channel: String,
+    pub(crate) chat_revision: u64,
+    pub command_failed: bool,
     pub streaming: bool,
     pub timecode: String,
     pub dropped: u64,
@@ -23,28 +27,94 @@ pub struct State {
     pub chat: VecDeque<(String, String)>,
 }
 pub type Shared = Arc<Mutex<State>>;
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
     Start,
     Stop,
 }
 
-pub fn spawn(channel_name: String) -> (Shared, Sender<Cmd>) {
+/// A click refers to the command and connection that were actually painted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Intent {
+    cmd: Cmd,
+    revision: u64,
+}
+
+impl State {
+    pub fn intent(&self) -> Option<Intent> {
+        self.obs.then_some(Intent {
+            cmd: if self.streaming { Cmd::Stop } else { Cmd::Start },
+            revision: self.revision,
+        })
+    }
+    fn status(&mut self, active: Option<bool>) {
+        let streaming = active.unwrap_or(false);
+        if self.obs != active.is_some() || self.streaming != streaming {
+            self.revision += 1;
+            self.command_failed = false;
+            self.clear_chat();
+        }
+        self.obs = active.is_some();
+        self.streaming = streaming;
+    }
+    fn clear_chat(&mut self) {
+        self.chat_revision += 1;
+        self.chat_joined = false;
+        self.chat.clear();
+    }
+    pub fn set_channel(&mut self, name: &str) {
+        if self.channel != name {
+            self.channel = name.into();
+            self.clear_chat();
+        }
+    }
+    fn subscription(&self) -> Option<(String, u64)> {
+        (self.streaming && !self.channel.is_empty()).then(|| (self.channel.clone(), self.chat_revision))
+    }
+}
+
+#[derive(Default)]
+pub struct Confirmation(Option<(Intent, Instant)>);
+impl Confirmation {
+    pub fn armed(&mut self, state: &State, now: Instant) -> bool {
+        self.0 = self.0.filter(|(i, until)| now < *until && Some(*i) == state.intent());
+        self.0.is_some()
+    }
+    pub fn click(&mut self, shown: Intent, state: &State, now: Instant) -> Option<Intent> {
+        if state.intent() != Some(shown) {
+            self.0 = None;
+            return None;
+        }
+        if self.armed(state, now) {
+            self.0 = None;
+            return Some(shown);
+        }
+        self.0 = Some((shown, now + Duration::from_secs(4)));
+        None
+    }
+}
+
+pub fn spawn(channel_name: String) -> (Shared, Sender<Intent>) {
     let s = Shared::default();
+    s.lock().unwrap().set_channel(&channel_name);
     let (tx, rx) = channel();
     let a = s.clone();
     std::thread::spawn(move || loop {
         let _ = obs(&a, &rx);
-        *a.lock().unwrap() = State::default();
+        a.lock().unwrap().status(None);
         std::thread::sleep(Duration::from_secs(10));
-        while rx.try_recv().is_ok() {} // a click made while OBS was away must not fire later
+        while rx.try_recv().is_ok() {}
     });
     let b = s.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
-        if !channel_name.is_empty() && b.lock().unwrap().streaming {
-            let _ = chat(&channel_name, &b, |s| s.streaming);
-            b.lock().unwrap().chat_joined = false;
+        let subscription = b.lock().unwrap().subscription();
+        if let Some((name, revision)) = subscription {
+            let _ = chat(&name, &b, |s| s.chat_revision == revision);
+            let mut x = b.lock().unwrap();
+            if x.chat_revision == revision {
+                x.chat_joined = false;
+            }
         }
     });
     (s, tx)
@@ -126,6 +196,9 @@ impl Ws {
         loop {
             let v = self.recv()?;
             if v["op"] == 7 && v["d"]["requestId"] == kind {
+                if v["d"]["requestStatus"]["result"] != true {
+                    return Err(Error::other(format!("OBS rejected {kind}")));
+                }
                 return Ok(v["d"]["responseData"].clone());
             }
         }
@@ -162,8 +235,7 @@ fn read(ws: &mut Ws, s: &Shared) -> Result<()> {
         None => None,
     };
     let mut x = s.lock().unwrap();
-    x.obs = true;
-    x.streaming = st["outputActive"].as_bool().unwrap_or(false);
+    x.status(Some(st["outputActive"].as_bool().ok_or(ErrorKind::InvalidData)?));
     x.timecode = st["outputTimecode"].as_str().unwrap_or("").split('.').next().unwrap_or("").into();
     x.dropped = st["outputSkippedFrames"].as_u64().unwrap_or(0);
     x.frames = st["outputTotalFrames"].as_u64().unwrap_or(0);
@@ -171,13 +243,22 @@ fn read(ws: &mut Ws, s: &Shared) -> Result<()> {
     x.mic_muted = muted;
     Ok(())
 }
-fn obs(s: &Shared, rx: &Receiver<Cmd>) -> Result<()> {
+fn obs(s: &Shared, rx: &Receiver<Intent>) -> Result<()> {
     let mut ws = login()?;
     loop {
         read(&mut ws, s)?;
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(c) => {
-                ws.ask(if c == Cmd::Start { "StartStream" } else { "StopStream" }, json!({}))?;
+                // Revalidate immediately before sending. A stale Stop must never
+                // turn into a Start, even across a reconnect or an external stop.
+                read(&mut ws, s)?;
+                if s.lock().unwrap().intent() == Some(c) {
+                    let result = ws.ask(if c.cmd == Cmd::Start { "StartStream" } else { "StopStream" }, json!({}));
+                    s.lock().unwrap().command_failed = result.is_err();
+                    if let Err(e) = result {
+                        cfg::report(e);
+                    }
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(_) => return Ok(()),
@@ -187,9 +268,15 @@ fn obs(s: &Shared, rx: &Receiver<Cmd>) -> Result<()> {
 
 /// Anonymous, read-only chat. Leaves when `stay` says so.
 fn chat(name: &str, s: &Shared, stay: impl Fn(&State) -> bool) -> Result<()> {
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     let addr = "irc.chat.twitch.tv:6667".to_socket_addrs()?.next().ok_or(ErrorKind::NotFound)?;
     let mut t = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
     t.set_read_timeout(Some(Duration::from_secs(1)))?;
+    if !stay(&s.lock().unwrap()) {
+        return Ok(());
+    }
     write!(t, "NICK justinfan{}\r\nJOIN #{}\r\n", 10000 + cfg::now() as u32 % 80000, name.to_lowercase())?;
     let mut r = BufReader::new(t.try_clone()?);
     let mut buf = vec![];
@@ -204,10 +291,15 @@ fn chat(name: &str, s: &Shared, stay: impl Fn(&State) -> bool) -> Result<()> {
         buf.clear();
         if let Some(x) = line.strip_prefix("PING") {
             write!(t, "PONG{x}\r\n")?;
-        } else if line.contains(" 366 ") {
-            s.lock().unwrap().chat_joined = true;
+            continue;
+        }
+        let mut x = s.lock().unwrap();
+        if !stay(&x) {
+            return Ok(());
+        }
+        if line.contains(" 366 ") {
+            x.chat_joined = true;
         } else if let Some(m) = message(&line) {
-            let mut x = s.lock().unwrap();
             x.chat.push_back(m);
             while x.chat.len() > 30 {
                 x.chat.pop_front();
@@ -235,6 +327,48 @@ pub fn probe(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_is_bound_to_command_connection_and_deadline() {
+        let now = Instant::now();
+        for on in [false, true] {
+            let mut s = State::default();
+            let mut confirm = Confirmation::default();
+            s.status(Some(on));
+            let i = s.intent().unwrap();
+            assert_eq!(confirm.click(i, &s, now), None);
+            s.status(Some(!on));
+            assert_eq!(confirm.click(i, &s, now), None);
+            assert_eq!(confirm.click(s.intent().unwrap(), &s, now), None);
+            s.status(None);
+            s.status(Some(!on));
+            let new = s.intent().unwrap();
+            assert_eq!(confirm.click(new, &s, now), None);
+            let later = now + Duration::from_secs(4);
+            assert_eq!(confirm.click(new, &s, later), None);
+            assert_eq!(confirm.click(new, &s, later), Some(new));
+            assert!(!confirm.armed(&s, later));
+        }
+    }
+    #[test]
+    fn chat_cannot_cross_channels_or_streams() {
+        let mut s = State::default();
+        s.status(Some(true));
+        s.set_channel("a");
+        let (_, rev) = s.subscription().unwrap();
+        s.chat.push_back(("test".into(), "hello".into()));
+        s.chat_joined = true;
+        s.set_channel("b");
+        assert!(s.chat.is_empty() && !s.chat_joined && s.chat_revision != rev);
+        assert_eq!(s.subscription().unwrap().0, "b");
+        s.set_channel("");
+        assert!(s.subscription().is_none());
+        s.set_channel("a");
+        s.status(Some(false));
+        assert!(s.subscription().is_none());
+    }
+
     #[test]
     fn irc_lines() {
         let m = super::message(":bob!bob@bob.tmi.twitch.tv PRIVMSG #channel :hi: there").unwrap();
