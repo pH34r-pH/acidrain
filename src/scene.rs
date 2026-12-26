@@ -29,7 +29,7 @@ pub fn panels(side: usize) -> &'static [(Id, [f32; 4])] {
     if side == 0 {
         &[(Id::Clock, [170., 96., 640., 330.]), (Id::Apps, [170., 960., 470., 250.]), (Id::Chat, [1790., 150., 660., 1010.])]
     } else {
-        &[(Id::Limits, [110., 80., 860., 500.]), (Id::Act, [110., 620., 720., 250.]), (Id::Git, [110., 910., 760., 270.]), (Id::Machine, [1990., 80., 460., 1100.])]
+        &[(Id::Machine, [110., 80., 460., 1100.]), (Id::Limits, [1600., 80., 860., 500.]), (Id::Act, [1740., 620., 720., 250.]), (Id::Git, [1700., 910., 760., 270.])]
     }
 }
 
@@ -210,64 +210,96 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             }
         }
         Id::Limits => {
-            let a = plan::codex_advice(w.p, w.c, w.now, w.off);
-            c.sheet(at, a.as_ref().map_or(fade(p, 0x80), |a| if a.1.warn { warn } else { p }));
-            c.t("Codex", x, y0 + 50., 30., INK, Head);
-            match a {
-                Some((used, a)) => {
-                    let col = if a.warn { warn } else { p };
+            let lead = w.p.lead(w.c, w.now, w.off);
+            c.sheet(at, lead.as_ref().map_or(fade(p, 0x80), |a| if a.2.warn { warn } else { p }));
+            match &lead {
+                Some((m, win, a)) => {
+                    let e = c.t(&*m.name, x, y0 + 50., 30., INK, Head);
+                    c.t(&*win.name, e + 12., y0 + 50., 26., DIM, Text);
                     c.r(&*a.reset_note, r - 24., y0 + 50., 26., DIM, Text);
-                    let e = c.t(format!("{used:.0}"), x - 8., y0 + 196., 178., INK, Big);
+                    let e = c.t(format!("{:.0}", win.used), x - 8., y0 + 196., 178., INK, Big);
                     c.t("%", e + 8., y0 + 196., 64., DIM, Big);
                     let head = c.fit(&a.head, 480., 36., Head);
                     c.r(head, r, y0 + 144., 36., if a.warn { warn } else { INK }, Head);
                     c.r(&*a.detail, r, y0 + 186., 26., DIM, Text);
-                    c.cells(x, y0 + 222., pw - 78., 40., 50, used as f32 / 100., a.mark as f32 / 100., col);
+                    c.cells(x, y0 + 222., pw - 78., 40., 50, win.used as f32 / 100., a.mark as f32 / 100., if a.warn { warn } else { p });
                     c.t(&*a.mark_note, x, y0 + 298., 23., DIM, Text);
                 }
                 None => {
-                    c.t("No reading yet in this window", x, y0 + 150., 36., INK, Head);
+                    c.t("Limits", x, y0 + 50., 30., INK, Head);
+                    c.t("No limit reading yet", x, y0 + 150., 36., INK, Head);
                     c.t("Codex logs one each time it is used", x, y0 + 190., 26., DIM, Text);
                 }
             }
-            // Claude, bottom left
-            c.t("Claude", x, y0 + 366., 28., INK, Head);
-            match &w.p.claude {
-                Some(k) => {
-                    c.r(format!("{} ago", plan::span((w.now - k.at) / 3600.)), x + 340., y0 + 366., 23., DIM, Text);
-                    for (i, (n, v)) in [("5 hour", k.five_hour), ("week", k.seven_day)].into_iter().enumerate() {
-                        let y = y0 + 410. + i as f32 * 42.;
-                        let v = v.filter(|v| v.1 > w.now).map_or(0., |v| v.0 as f32);
-                        c.t(n, x, y, 24., DIM, Text);
-                        c.cells(x + 84., y - 20., 180., 22., 16, v / 100., 0., if v > 85. { warn } else { s });
-                        c.r(format!("{v:.0}%"), x + 340., y, 26., INK, Text);
-                    }
+            // Everything else that is metered: limits as cells, unlimited things as today's tokens
+            let is_lead = |m: &plan::Meter, n: &str| lead.as_ref().is_some_and(|l| l.0.id == m.id && l.1.name == n);
+            let mut rows: Vec<(String, Option<f32>, String, bool)> = vec![];
+            for m in &w.p.meters {
+                for v in m.windows.iter().filter(|v| v.resets_at > w.now && !is_lead(m, &v.name)) {
+                    let warn = plan::advice(m, v, w.c, w.now, w.off).is_some_and(|a| a.warn);
+                    rows.push((format!("{} {}", m.name, v.name), Some(v.used as f32 / 100.), format!("{:.0}%", v.used), warn));
                 }
-                None => {
-                    c.t("No limit reading yet", x, y0 + 408., 24., DIM, Text);
+                if m.windows.is_empty() {
+                    let t = m.tokens.iter().sum::<f64>();
+                    let t = if t >= 1e6 { format!("{:.1}M", t / 1e6) } else { format!("{:.0}K", t / 1e3) };
+                    rows.push((m.name.clone(), None, format!("{t} tokens, 28d"), false));
                 }
             }
-            // Burn rate, bottom right: one bar per window, split by provider
+            rows.sort_by(|a, b| b.3.cmp(&a.3).then(b.1.partial_cmp(&a.1).unwrap()));
+            c.t("Also metered", x, y0 + 366., 28., INK, Head);
+            for (i, (name, used, text, bad)) in rows.iter().take(3).enumerate() {
+                let y = y0 + 404. + i as f32 * 33.;
+                let ink = if *bad { warn } else { INK };
+                match used {
+                    Some(u) => {
+                        let name = c.fit(name, 180., 23., Text);
+                        c.t(name, x, y, 23., DIM, Text);
+                        c.cells(x + 190., y - 18., 110., 19., 10, *u, 0., if *bad { warn } else { s });
+                        c.r(&**text, x + 368., y, 24., ink, Text);
+                    }
+                    None => {
+                        c.t(&**name, x, y, 23., DIM, Text);
+                        c.r(&**text, x + 368., y, 23., ink, Text);
+                    }
+                }
+            }
+            if rows.is_empty() {
+                c.t("Nothing else reports yet", x, y0 + 404., 23., DIM, Text);
+            }
+            // Burn rate: one bar per span, split by who gets paid, in the order listed
+            let tones = [p, s, 0xFFE8EAF0, fade(p, 0x90), fade(s, 0x90)];
+            let paid: Vec<_> = w.p.meters.iter().filter(|m| m.usd.iter().any(|v| *v > 0.)).take(5).collect();
             let bx = x0 + 440.;
-            let e = c.t("Burn per day", bx, y0 + 366., 28., INK, Head);
-            let e = c.t("Codex", e + 26., y0 + 366., 23., p, Text);
-            c.t("Claude", e + 14., y0 + 366., 23., s, Text);
+            let mut e = c.t("Burn per day", bx, y0 + 366., 28., INK, Head) + 12.;
+            for (m, col) in paid.iter().zip(tones) {
+                if e + c.ink.width(&m.name, 23., Text) + 14. <= r {
+                    e = c.t(&*m.name, e + 14., y0 + 366., 23., col, Text);
+                }
+            }
             let avg = |v: &[f64], n: usize| (v.iter().rev().take(n).sum::<f64>() / n as f64) as f32;
-            let rows = SPANS.map(|n| (n, avg(&w.p.usd_codex, n), avg(&w.p.usd_claude, n)));
-            let top = rows.iter().map(|r| r.1 + r.2).fold(1., f32::max);
-            for (i, (n, a, b)) in rows.into_iter().enumerate() {
+            let top = SPANS.iter().map(|n| paid.iter().map(|m| avg(&m.usd, *n)).sum::<f32>()).fold(1., f32::max);
+            for (i, n) in SPANS.into_iter().enumerate() {
                 let y = y0 + 398. + i as f32 * 25.;
-                let full = r - bx - 150.;
                 c.r(format!("{n}d"), bx + 42., y, 22., DIM, Text);
-                c.b(bx + 56., y - 14., full * a / top, 13., p);
-                c.b(bx + 56. + full * a / top + 2., y - 14., full * b / top, 13., s);
-                c.r(format!("${}", thousands((a + b).round() as u32)), r, y, 24., INK, Text);
+                let (mut at, mut sum) = (bx + 56., 0.);
+                for (m, col) in paid.iter().zip(tones) {
+                    let v = avg(&m.usd, n);
+                    let wide = (r - bx - 150.) * v / top;
+                    c.b(at, y - 14., (wide - 2.).max(0.), 13., col);
+                    at += wide;
+                    sum += v;
+                }
+                c.r(format!("${}", thousands(sum.round() as u32)), r, y, 24., INK, Text);
             }
         }
         Id::Act => {
             let mut v: Vec<(&str, String, bool)> = vec![];
-            if let Some((_, a)) = plan::codex_advice(w.p, w.c, w.now, w.off).filter(|a| a.1.warn) {
-                v.push(("Codex", a.head, true));
+            for m in &w.p.meters {
+                for win in &m.windows {
+                    if let Some(a) = plan::advice(m, win, w.c, w.now, w.off).filter(|a| a.warn) {
+                        v.push((&m.name, a.head, true));
+                    }
+                }
             }
             if low_memory(w.s) {
                 let who = w.s.top_mem.iter().find(|m| m.0 != "Memory Compression").map_or(String::new(), |m| format!(", {} holds {}", m.0, gb(m.1)));

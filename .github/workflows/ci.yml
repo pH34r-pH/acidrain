@@ -18,7 +18,7 @@ jobs:
       - name: Render the demo scene
         run: |
           New-Item -ItemType Directory "$HOME/.acidrain", shots | Out-Null
-          Copy-Item art, fonts "$HOME/.acidrain" -Recurse
+          Copy-Item fonts "$HOME/.acidrain" -Recurse
           Start-Process target/release/acidrain.exe '--shot','shots','--demo' -Wait
           if (-not (Get-ChildItem shots/*.bmp)) { throw 'nothing was rendered' }
       - name: Publish a release
@@ -27,6 +27,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory pack | Out-Null
-          Copy-Item target/release/acidrain.exe, art, fonts, extras, install.ps1, README.md, LICENSE pack -Recurse
+          Copy-Item target/release/acidrain.exe, fonts, extras, install.ps1, README.md, LICENSE pack -Recurse
           Compress-Archive pack/* acidrain-windows-x64.zip
           gh release create $env:GITHUB_REF_NAME acidrain-windows-x64.zip --generate-notes

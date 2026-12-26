@@ -17,7 +17,7 @@ pub fn now() -> f64 {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Reset {
-    /// "codex" or "claude"
+    /// A meter id, such as codex or claude
     pub provider: String,
     /// Such as 2026-12-26T16:00:00-08:00
     pub at: String,
@@ -48,9 +48,15 @@ pub struct Config {
     pub presets: Vec<[String; 3]>,
     /// Channel whose chat shows while OBS is streaming. Empty means none.
     pub twitch: String,
+    /// Latitude and longitude the world is seen from. A city is close enough.
+    pub home: (f32, f32),
     /// Body text and display families, from ~/.acidrain/fonts or installed in Windows
     pub text_font: String,
     pub display_font: String,
+    /// Commands that print a usage meter as JSON, each a program and its arguments
+    pub meters: Vec<Vec<String>>,
+    /// Your own names for meters, by id
+    pub names: std::collections::HashMap<String, String>,
     pub apps: Vec<App>,
     pub arrange: Vec<Slot>,
     /// How much the wall moves, 0 (still) to 1
@@ -75,8 +81,11 @@ impl Default for Config {
                 p("#ff8a1f", "#2f8bff", "#ff2e4d"),
             ],
             twitch: String::new(),
+            home: (34.05, -118.24),
             text_font: "Atkinson Hyperlegible Next".into(),
             display_font: "Chakra Petch".into(),
+            meters: vec![],
+            names: Default::default(),
             apps: [
                 ("Discord", "Discord", "com.squirrel.Discord.Discord", 1),
                 ("Battle.net", "Battle.net", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\Battle.net\\Battle.net Launcher.exe", 1),

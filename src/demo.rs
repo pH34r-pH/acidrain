@@ -1,7 +1,7 @@
 //! Invented numbers for screenshots and for trying the scene without any accounts.
 use crate::cfg::{self, Config};
 use crate::hist::{self, Hist};
-use crate::plan::{Claude, Git, Plan};
+use crate::plan::{Git, Meter, Plan, Window};
 use crate::sys::{Disk, Gpu, Stats};
 
 #[allow(clippy::field_reassign_with_default)]
@@ -11,12 +11,30 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
     let c = Config { twitch: "your_channel".into(), ..Default::default() };
     let p = Plan {
         at: now,
-        usd_codex: (0..28).map(|i| 14. + 9. * wobble(i, 0.8) as f64).collect(),
-        usd_claude: (0..28).map(|i| 9. + 5. * wobble(i, 1.1) as f64).collect(),
-        codex: vec![(now - 40. * 3600., 0.), (now - 3. * 3600., 31.), (now - 600., 34.)],
-        codex_reset: now + 128. * 3600.,
-        codex_window_h: 168.,
-        claude: Some(Claude { at: now - 300., five_hour: Some((22., now + 7200.)), seven_day: Some((48., now + 260000.)) }),
+        meters: vec![
+            Meter {
+                id: "codex".into(),
+                name: "Codex".into(),
+                nation: "OpenAI".into(),
+                at: now,
+                windows: vec![Window { name: "week".into(), used: 34., resets_at: now + 128. * 3600., hours: 168., seen: vec![(now - 40. * 3600., 0.), (now - 3. * 3600., 31.), (now - 600., 34.)] }],
+                usd: (0..28).map(|i| 14. + 9. * wobble(i, 0.8) as f64).collect(),
+                tokens: vec![],
+            },
+            Meter {
+                id: "claude".into(),
+                name: "Claude".into(),
+                nation: "Anthropic".into(),
+                at: now - 300.,
+                windows: vec![
+                    Window { name: "5 hour".into(), used: 22., resets_at: now + 7200., hours: 5., seen: vec![(now - 7200., 14.), (now - 300., 22.)] },
+                    Window { name: "week".into(), used: 48., resets_at: now + 260000., hours: 168., seen: vec![(now - 90000., 46.), (now - 300., 48.)] },
+                ],
+                usd: (0..28).map(|i| 9. + 5. * wobble(i, 1.1) as f64).collect(),
+                tokens: vec![],
+            },
+            Meter { id: "local".into(), name: "Local models".into(), tokens: vec![310_000.; 28], ..Default::default() },
+        ],
         git: Git {
             at: now,
             days: (0..28).map(|i| (12. + 11. * wobble(i, 1.3)).max(0.) as u32).collect(),

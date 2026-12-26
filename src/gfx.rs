@@ -8,8 +8,6 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 /// A top-down 32-bit bitmap selected into its own memory DC.
@@ -89,39 +87,6 @@ pub struct Px {
     pub h: i32,
 }
 
-/// Decodes `path`, scales it to cover `full`, and returns the `view` part of that.
-pub fn load_cover(path: &Path, full: (i32, i32), view: Px) -> Result<Dib> {
-    unsafe {
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let dec = wic.CreateDecoderFromFilename(
-            &HSTRING::from(path),
-            None,
-            GENERIC_READ,
-            WICDecodeMetadataCacheOnDemand,
-        )?;
-        let frame = dec.GetFrame(0)?;
-        let (mut iw, mut ih) = (0, 0);
-        frame.GetSize(&mut iw, &mut ih)?;
-        let s = (full.0 as f64 / iw as f64).max(full.1 as f64 / ih as f64);
-        let (sw, sh) = ((iw as f64 * s).ceil() as u32, (ih as f64 * s).ceil() as u32);
-        let scaler = wic.CreateBitmapScaler()?;
-        scaler.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant)?;
-        let conv = wic.CreateFormatConverter()?;
-        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let rc = WICRect {
-            X: (sw as i32 - full.0) / 2 + view.x,
-            Y: (sh as i32 - full.1) / 2 + view.y,
-            Width: view.w,
-            Height: view.h,
-        };
-        let mut d = Dib::new(view.w, view.h)?;
-        let px = d.px();
-        let bytes = std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, px.len() * 4);
-        conv.CopyPixels(&rc, view.w as u32 * 4, bytes)?;
-        Ok(d)
-    }
-}
-
 pub fn rgb(p: u32) -> [f32; 3] {
     [(p >> 16 & 255) as f32 / 255., (p >> 8 & 255) as f32 / 255., (p & 255) as f32 / 255.]
 }
@@ -184,7 +149,11 @@ impl Ink {
         }
     }
 
+    /// A bundled font can become unreadable while running, such as during an update. Then the system one serves.
     fn layout(&self, s: &str, size: f32, font: Font) -> Result<IDWriteTextLayout> {
+        self.layout_from(s, size, font, true).or_else(|_| self.layout_from(s, size, font, false))
+    }
+    fn layout_from(&self, s: &str, size: f32, font: Font, bundled: bool) -> Result<IDWriteTextLayout> {
         let (family, weight) = match font {
             Font::Big => (&self.display, 300),
             Font::Head => (&self.display, 600),
@@ -194,7 +163,7 @@ impl Ink {
         unsafe {
             // Bundled fonts first, then installed ones. An unknown name falls back to the Windows UI font.
             let (mut i, mut ours) = (0, BOOL(0));
-            if let Some(c) = &self.bundled {
+            if let (Some(c), true) = (&self.bundled, bundled) {
                 c.FindFamilyName(family, &mut i, &mut ours)?;
             }
             let from: Option<IDWriteFontCollection> = if ours.as_bool() { self.bundled.as_ref().map(|c| c.cast()).transpose()? } else { None };

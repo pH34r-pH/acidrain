@@ -25,7 +25,7 @@ if ($Uninstall) {
         Start-Process $exe '--no-autostart' -Wait
         Stop-Acidrain
         Remove-Item $exe
-        Remove-Item (Join-Path $to 'art'), (Join-Path $to 'fonts') -Recurse
+        Remove-Item (Join-Path $to 'fonts') -Recurse
     }
     Write-Output "Removed. Your settings and history are still in $to."
     return
@@ -42,7 +42,7 @@ if (-not (Test-Path $new)) {
 New-Item -ItemType Directory -Force $to | Out-Null
 Stop-Acidrain
 Copy-Item $new $exe -Force
-Copy-Item (Join-Path $PSScriptRoot 'art'), (Join-Path $PSScriptRoot 'fonts') $to -Recurse -Force
+Copy-Item (Join-Path $PSScriptRoot 'fonts') $to -Recurse -Force
 if ($Autostart) { Start-Process $exe '--autostart' -Wait }
 if ($Style) { Start-Process $exe '--style' -Wait }
 Start-Process $exe

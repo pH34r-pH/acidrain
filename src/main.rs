@@ -3,8 +3,8 @@
 mod arrange;
 mod audio;
 mod cfg;
+mod city;
 mod demo;
-mod fx;
 mod gfx;
 mod hist;
 mod live;
@@ -12,9 +12,10 @@ mod plan;
 mod scene;
 mod skin;
 mod sys;
+mod world;
 
 use cfg::Config;
-use fx::{Flow, Wall};
+use city::{City, Colors, Flow};
 use gfx::*;
 use hist::Hist;
 use plan::Plan;
@@ -55,7 +56,7 @@ struct Screen {
     rect: RECT,
     scale: f32,
     win: HWND,
-    wall: Option<Wall>,
+    wall: Option<City>,
     views: Vec<View>,
     bars: [i32; BARS],
     covered: bool,
@@ -78,10 +79,13 @@ impl Screen {
         let f = |v: f32| (v * self.scale).round() as i32;
         Px { x: f(r[0]), y: f(r[1]), w: f(r[2]), h: f(r[3]) }
     }
-    fn load(&mut self) -> Result<()> {
+    /// Builds the city for this monitor. Needed again when colors, fonts or home change.
+    fn build(&mut self, k: &Skin, ink: &Ink, c: &Config, p: &Plan) -> Result<()> {
         let (w, h) = (self.rect.right - self.rect.left, self.rect.bottom - self.rect.top);
-        let f = cfg::dir().join("art").join(if self.side == 0 { "wall-left.png" } else { "wall-right.png" });
-        self.wall = Some(Wall::new(load_cover(&f, (w, h), Px { x: 0, y: 0, w, h })?, self.side)?);
+        let colors = Colors { primary: k.primary, secondary: k.secondary, warning: k.warning };
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);
+        self.wall = None; // free the old one first
+        self.wall = Some(City::new(self.side, w, h, colors, ink, c.home, threads, &p.traffic())?);
         Ok(())
     }
     /// Keeps wall and particle drawing out from under the visible panels and the bars.
@@ -112,7 +116,7 @@ impl Screen {
     /// Repaints the wall. Panels are redrawn right after, on top of their new background.
     fn paint_wall(&mut self, dc: HDC) {
         self.clip(dc);
-        if let Some(w) = &mut self.wall {
+        if let Some(w) = &self.wall {
             w.show(dc);
         }
         Self::unclip(dc);
@@ -324,20 +328,11 @@ fn flow(h: &Hist, s: &Stats) -> Flow {
         disk: h.level(hist::DISK, s.disk_read + s.disk_write),
         reads: share(s.disk_read, s.disk_write),
         page: h.level(hist::FAULT, s.faults),
-        heat: 0.,
+        threads: s.threads.clone(),
+        gpus: s.gpus.iter().map(|g| g.util as f32 / 100.).collect(),
+        hot: [s.cpu_temp > 85., s.gpus.first().is_some_and(|g| g.temp > 82), s.gpus.get(1).is_some_and(|g| g.temp > 82)],
     }
 }
-/// Heat for one monitor: the CPU warms the left wall, the two GPUs warm the halves of the right one.
-fn heat(side: usize, h: &Hist, s: &Stats) -> (f32, f32, bool) {
-    let r = readings(s);
-    let l = |i: usize| h.level(i, r[i]);
-    if side == 0 {
-        (l(hist::T_CPU), l(hist::T_CPU), r[hist::T_CPU] > 80.)
-    } else {
-        (l(hist::T_GPU), l(hist::T_GPU + 1), r[hist::T_GPU].max(r[hist::T_GPU + 1]) > 80.)
-    }
-}
-
 fn ink_of(c: &Config) -> Result<Ink> {
     Ink::new(&cfg::dir().join("fonts"), &c.text_font, &c.display_font)
 }
@@ -376,17 +371,13 @@ fn shot(dir: &Path, fake: bool, frames: usize) -> Result<()> {
             l.chat = [("demo_one", "demo message, short"), ("demo_two", "a longer demo message that has to wrap onto a second line to prove that wrapping works"), ("demo_three", "gg")].map(|(a, b)| (a.to_string(), b.to_string())).into();
         }
         for (i, sc) in screens().iter_mut().enumerate() {
-            sc.load()?;
+            sc.build(&k, &ink, &c, &p)?;
             let mut out = Dib::new(sc.rect.right - sc.rect.left, sc.rect.bottom - sc.rect.top)?;
-            let (a, b, danger) = heat(sc.side, &h, &s);
-            let w = sc.wall.as_mut().unwrap();
-            w.paint(k.primary, k.secondary, k.warning, danger);
-            w.set_heat(a, b);
             sc.paint_wall(out.dc);
             let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false };
             sc.paint_panels(out.dc, &ink, &world)?;
-            let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.75, reads: 0.6, page: 0.6, heat: 0.6 };
-            (0..60).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
+            let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..64).map(|i| 0.2 + 0.6 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![0.18, 0.74], hot: [false; 3] };
+            (0..90).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
             let demo: Vec<f32> = (0..BARS).map(|i| ((-(i as f32) / 18.).exp() * (0.65 + 0.35 * (i as f32 * 1.7).sin()) + 0.06).clamp(0., 1.)).collect();
             sc.paint_bars(out.dc, &demo, &k)?;
             out.save_bmp(&dir.join(format!("wall-{i}{name}.bmp"))).ok();
@@ -421,9 +412,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         }
         let (mut c_time, mut p_time) = (mtime(&Config::path()), mtime(&Plan::path()));
         let start = Instant::now();
-        let (mut next, mut next_collect, mut next_heat) = (start, start, start);
+        let (mut next, mut next_collect) = (start, start);
         let (mut beat, mut armed, mut f) = (0u64, None::<Instant>, Flow::default());
-        let mut warm = [(-1f32, -1f32, false); 2];
         let mut last_frame = Instant::now();
         loop {
             let mut change = None;
@@ -507,9 +497,6 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         }
                         continue;
                     }
-                    for s in &mut list {
-                        s.load()?;
-                    }
                     REPAINT.set(false);
                     fresh = true;
                 }
@@ -523,31 +510,26 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     h.add((cfg::now() / 60.) as u32, readings(&stats));
                     f = flow(&h, &stats);
                 }
-                let warm_up = now >= next_heat;
-                if warm_up {
-                    next_heat = now + Duration::from_secs(4);
+                if fresh {
+                    for s in &mut list {
+                        s.build(&k, &ink, &c, &p)?;
+                    }
                 }
                 let state = shared.lock().unwrap().clone();
                 for s in &mut list {
-                    let x = heat(s.side, &h, &stats);
-                    let old = warm[s.side];
-                    let moved = warm_up && ((x.0 - old.0).abs() > 0.03 || (x.1 - old.1).abs() > 0.03 || x.2 != old.2);
                     if s.covered && !fresh {
                         continue;
                     }
                     let dc = GetDC(Some(s.win));
-                    if fresh || moved {
-                        warm[s.side] = x;
-                        if let Some(w) = &mut s.wall {
-                            w.paint(k.primary, k.secondary, k.warning, x.2);
-                            w.set_heat(x.0, x.1);
-                        }
+                    if fresh {
                         s.paint_wall(dc);
                     }
                     let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: armed.is_some() };
                     let r = s.paint_panels(dc, &ink, &w);
                     ReleaseDC(Some(s.win), dc);
-                    r?;
+                    if let Err(e) = r {
+                        log(&e); // one bad frame is not worth losing the desktop over
+                    }
                 }
                 if !awake {
                     sound.stop();
@@ -566,9 +548,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 sound.poll();
                 for s in list.iter_mut().filter(|s| !s.covered) {
                     let dc = GetDC(Some(s.win));
-                    let warm = heat(s.side, &h, &stats);
                     if c.motion > 0. {
-                        s.animate(dc, &Flow { heat: warm.0.max(warm.1), ..f }, dt, c.motion.min(1.));
+                        s.animate(dc, &f, dt, c.motion.min(1.));
                     }
                     let r = s.paint_bars(dc, &sound.bars, &k);
                     ReleaseDC(Some(s.win), dc);

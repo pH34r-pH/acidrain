@@ -17,22 +17,35 @@ pub const SPANS: [usize; 4] = [3, 7, 14, 28];
 #[serde(default)]
 pub struct Plan {
     pub at: f64,
-    /// API-price value per day, oldest first, 28 days
-    pub usd_codex: Vec<f64>,
-    pub usd_claude: Vec<f64>,
-    /// (time, percent used) readings within the current window
-    pub codex: Vec<(f64, f64)>,
-    pub codex_reset: f64,
-    pub codex_window_h: f64,
-    pub claude: Option<Claude>,
+    pub meters: Vec<Meter>,
     pub git: Git,
 }
+/// One subscription, API or local model. Built-in and drop-in meters are the same thing.
 #[derive(Serialize, Deserialize, Default, Clone)]
-pub struct Claude {
+#[serde(default)]
+pub struct Meter {
+    pub id: String,
+    pub name: String,
+    /// The nation in the city that this money or traffic goes to
+    pub nation: String,
     pub at: f64,
-    /// (percent used, resets at)
-    pub five_hour: Option<(f64, f64)>,
-    pub seven_day: Option<(f64, f64)>,
+    pub windows: Vec<Window>,
+    /// API-price value and tokens per day, oldest first, 28 days
+    pub usd: Vec<f64>,
+    pub tokens: Vec<f64>,
+}
+/// A limit that refills, such as a 5-hour or weekly allowance.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Window {
+    pub name: String,
+    /// percent
+    pub used: f64,
+    pub resets_at: f64,
+    /// length of the window
+    pub hours: f64,
+    /// (time, percent used) readings since it began, kept by acidrain
+    pub seen: Vec<(f64, f64)>,
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
@@ -48,6 +61,27 @@ pub struct Git {
 }
 
 impl Plan {
+    /// Share of recent AI spend by the nation that receives it, so its road carries the traffic.
+    pub fn traffic(&self) -> std::collections::HashMap<String, f32> {
+        let day = |m: &Meter| m.usd.iter().rev().take(3).sum::<f64>() as f32;
+        let all: f32 = self.meters.iter().map(day).sum::<f32>().max(1.);
+        let mut t = std::collections::HashMap::new();
+        for m in self.meters.iter().filter(|m| !m.nation.is_empty()) {
+            *t.entry(m.nation.clone()).or_insert(0.) += day(m) / all;
+        }
+        if self.git.days.last().is_some_and(|d| *d > 0) {
+            *t.entry("Microsoft".into()).or_insert(0.) += 0.15;
+        }
+        t
+    }
+    /// The limit that matters most: one with an extra reset coming, then one in trouble, then the fullest.
+    pub fn lead(&self, c: &Config, now: f64, off: i64) -> Option<(&Meter, &Window, Advice)> {
+        let all = self.meters.iter().flat_map(|m| m.windows.iter().map(move |w| (m, w)));
+        all.filter_map(|(m, w)| Some((m, w, advice(m, w, c, now, off)?))).max_by(|a, b| {
+            let rank = |x: &(&Meter, &Window, Advice)| (c.announced(&x.0.id, now).is_some_and(|t| t < x.1.resets_at), x.2.warn);
+            rank(a).cmp(&rank(b)).then(a.1.used.total_cmp(&b.1.used))
+        })
+    }
     pub fn path() -> PathBuf {
         cfg::dir().join("plan.json")
     }
@@ -138,13 +172,10 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
         reset_note: format!("resets in {}", span(h)),
     }
 }
-pub fn codex_advice(p: &Plan, c: &Config, now: f64, off: i64) -> Option<(f64, Advice)> {
-    let used = p.codex.last()?.1;
-    if p.codex_reset <= now {
-        return None; // the reading is from a window that has ended
-    }
-    let start = p.codex_reset - p.codex_window_h * 3600.;
-    Some((used, advise(used, pace(&p.codex, start, now), p.codex_reset, c.announced("codex", now), now, off)))
+/// None when the reading is from a window that has ended.
+pub fn advice(m: &Meter, w: &Window, c: &Config, now: f64, off: i64) -> Option<Advice> {
+    let start = w.resets_at - w.hours * 3600.;
+    (w.resets_at > now).then(|| advise(w.used, pace(&w.seen, start, now), w.resets_at, c.announced(&m.id, now), now, off))
 }
 
 // ---- collector ----
@@ -209,36 +240,50 @@ struct Rate {
     output_cost_per_token: Option<f64>,
 }
 
-fn spend(plan: &mut Plan, today: i64, off: i64) -> Option<()> {
+/// Per provider, value and tokens for each of 28 days.
+type Days = HashMap<&'static str, (Vec<f64>, Vec<f64>)>;
+fn who(model: &str) -> &'static str {
+    if model.starts_with("claude") {
+        "claude"
+    } else if model.starts_with("gpt") || model.starts_with("codex") {
+        "codex"
+    } else if model.starts_with("gemini") {
+        "antigravity"
+    } else {
+        "local"
+    }
+}
+fn spend(today: i64, off: i64) -> Option<Days> {
     let t3 = cfg::home().join(".t3/userdata");
     // The cache file name carries a version, so take the newest.
     let file = std::fs::read_dir(&t3).ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("usage-scan-cache-")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?.path();
     let c: Cache = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let r: Rates = serde_json::from_slice(&std::fs::read(t3.join("usage-model-rates.json")).ok()?).ok()?;
-    let price: Vec<Option<(bool, [f64; 4])>> = c
+    let price: Vec<Option<[f64; 4]>> = c
         .models
         .iter()
         .map(|m| {
-            let x = ["", "openai/", "anthropic/"].iter().find_map(|p| r.document.get(&format!("{p}{m}")))?;
+            let x = ["", "openai/", "anthropic/", "gemini/"].iter().find_map(|p| r.document.get(&format!("{p}{m}")))?;
             let i = x.input_cost_per_token?;
-            Some((m.starts_with("claude"), [i, x.cache_read_input_token_cost.unwrap_or(i), x.cache_creation_input_token_cost.unwrap_or(i), x.output_cost_per_token.unwrap_or(0.)]))
+            Some([i, x.cache_read_input_token_cost.unwrap_or(i), x.cache_creation_input_token_cost.unwrap_or(i), x.output_cost_per_token.unwrap_or(0.)])
         })
         .collect();
-    let (mut seen, mut codex, mut claude) = (HashSet::new(), vec![0.; 28], vec![0.; 28]);
+    let (mut seen, mut out) = (HashSet::new(), Days::new());
     for row in c.files.values().flat_map(|f| &f.r) {
         let ago = today - (row.t as i64 / 1000 + off).div_euclid(86400);
         // Forked sessions repeat rows, so each request counts once.
         if !(0..28).contains(&ago) || !seen.insert(row.id) {
             continue;
         }
-        if let Some(Some((is_claude, p))) = price.get(row.model) {
-            let v: f64 = row.tok.iter().zip(p).map(|(a, b)| a * b).sum();
-            let days = if *is_claude { &mut claude } else { &mut codex };
-            days[27 - ago as usize] += v;
+        let Some(model) = c.models.get(row.model) else { continue };
+        let d = out.entry(who(model)).or_insert_with(|| (vec![0.; 28], vec![0.; 28]));
+        let day = 27 - ago as usize;
+        if let Some(Some(p)) = price.get(row.model) {
+            d.0[day] += row.tok.iter().zip(p).map(|(a, b)| a * b).sum::<f64>();
         }
+        d.1[day] += row.tok.iter().sum::<f64>();
     }
-    (plan.usd_codex, plan.usd_claude) = (codex, claude);
-    Some(())
+    Some(out)
 }
 
 fn walk(d: &Path, newer: f64, out: &mut Vec<PathBuf>) {
@@ -251,11 +296,11 @@ fn walk(d: &Path, newer: f64, out: &mut Vec<PathBuf>) {
         }
     }
 }
-fn codex(plan: &mut Plan, now: f64) {
+fn codex(old: Option<&Window>, now: f64) -> Option<Window> {
     let mut files = vec![];
     walk(&cfg::home().join(".codex/sessions"), now - 86400., &mut files);
     // Keep earlier readings: a busy session's tail may no longer reach back to them.
-    let mut pts: Vec<(f64, f64, f64, f64)> = plan.codex.iter().map(|p| (p.0, p.1, plan.codex_reset, plan.codex_window_h)).collect();
+    let mut pts: Vec<(f64, f64, f64, f64)> = old.iter().flat_map(|w| w.seen.iter().map(|p| (p.0, p.1, w.resets_at, w.hours))).collect();
     for f in files {
         let Ok(mut fh) = std::fs::File::open(&f) else { continue };
         let len = fh.metadata().map_or(0, |m| m.len());
@@ -275,7 +320,7 @@ fn codex(plan: &mut Plan, now: f64) {
         }
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let Some(last) = pts.last().copied() else { return };
+    let last = pts.last().copied()?;
     let mut keep: Vec<(f64, f64)> = vec![];
     for p in pts.iter().filter(|p| (p.2 - last.2).abs() < 3600.) {
         match keep.last() {
@@ -283,17 +328,94 @@ fn codex(plan: &mut Plan, now: f64) {
             _ => keep.push((p.0, p.1)),
         }
     }
-    (plan.codex, plan.codex_reset, plan.codex_window_h) = (keep, last.2, last.3);
+    Some(Window { name: "week".into(), used: last.1, resets_at: last.2, hours: last.3, seen: keep })
 }
 
-fn claude() -> Option<Claude> {
+fn claude() -> Option<Meter> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cfg::dir().join("claude-limits.json")).ok()?).ok()?;
-    let w = |k: &str| {
+    let w = |k: &str, name: &str, hours: f64| {
         let x = &v["rate_limits"][k];
         let r = x["resets_at"].as_f64().or_else(|| x["resets_at"].as_str().and_then(cfg::parse_time))?;
-        Some((x["used_percentage"].as_f64()?, r))
+        Some(Window { name: name.into(), used: x["used_percentage"].as_f64()?, resets_at: r, hours, seen: vec![] })
     };
-    Some(Claude { at: v["at"].as_f64()?, five_hour: w("five_hour"), seven_day: w("seven_day") })
+    Some(Meter { at: v["at"].as_f64()?, windows: [w("five_hour", "5 hour", 5.), w("seven_day", "week", 168.)].into_iter().flatten().collect(), ..Default::default() })
+}
+
+/// What a drop-in file or command provides. See README, "Add a meter".
+#[derive(Deserialize)]
+struct DropIn {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    nation: String,
+    #[serde(default)]
+    at: f64,
+    #[serde(default)]
+    windows: Vec<Window>,
+    /// "2026-12-26": {"usd": 1.5, "tokens": 20000}
+    #[serde(default)]
+    days: HashMap<String, HashMap<String, f64>>,
+}
+fn drop_in(json: &[u8], today: i64, now: f64) -> Option<Meter> {
+    let d: DropIn = serde_json::from_slice(json).ok()?;
+    let mut m = Meter { id: d.id, name: d.name, nation: d.nation, at: if d.at > 0. { d.at } else { now }, windows: d.windows, usd: vec![0.; 28], tokens: vec![0.; 28] };
+    for (day, v) in d.days {
+        let Some(t) = cfg::parse_time(&format!("{day}T00:00:00Z")) else { continue };
+        let ago = today - (t / 86400.) as i64;
+        if (0..28).contains(&ago) {
+            m.usd[27 - ago as usize] = v.get("usd").copied().unwrap_or(0.);
+            m.tokens[27 - ago as usize] = v.get("tokens").copied().unwrap_or(0.);
+        }
+    }
+    Some(m)
+}
+fn drop_ins(c: &Config, today: i64, now: f64) -> Vec<Meter> {
+    let dir = cfg::dir().join("meters");
+    let _ = std::fs::create_dir_all(&dir);
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).filter_map(|e| std::fs::read(e.path()).ok());
+    let commands = c.meters.iter().filter_map(|cmd| {
+        let (exe, args) = cmd.split_first()?;
+        let mut child = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).creation_flags(0x08000000).spawn().ok()?;
+        let mut out = child.stdout.take()?;
+        let read = std::thread::spawn(move || {
+            let mut b = vec![];
+            out.read_to_end(&mut b).ok().map(|_| b)
+        });
+        for _ in 0..300 {
+            if child.try_wait().ok()?.is_some() {
+                return read.join().ok()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = child.kill(); // a stuck command must not stop the others
+        None
+    });
+    files.chain(commands).filter_map(|b| drop_in(&b, today, now)).collect()
+}
+/// Adds or fills in a meter, and carries over earlier readings of the same window so pace can be worked out.
+fn merge(all: &mut Vec<Meter>, mut m: Meter, old: &[Meter], now: f64) {
+    for w in &mut m.windows {
+        let before = old.iter().filter(|o| o.id == m.id).flat_map(|o| &o.windows).find(|o| o.name == w.name && (o.resets_at - w.resets_at).abs() < 3600.);
+        if w.seen.is_empty() {
+            w.seen = before.map(|b| b.seen.clone()).unwrap_or_default();
+            if w.seen.last().is_none_or(|l| w.used > l.1) {
+                w.seen.push((if m.at > 0. { m.at } else { now }, w.used));
+            }
+        }
+    }
+    match all.iter_mut().find(|x| x.id == m.id) {
+        Some(x) => {
+            let has = |v: &[f64]| v.iter().any(|v| *v > 0.);
+            if !m.windows.is_empty() {
+                (x.windows, x.at) = (m.windows, m.at);
+            }
+            if has(&m.usd) || has(&m.tokens) {
+                (x.usd, x.tokens) = (m.usd, m.tokens);
+            }
+        }
+        None => all.push(m),
+    }
 }
 
 fn gh(args: &[&str]) -> Option<serde_json::Value> {
@@ -336,9 +458,35 @@ pub fn collect() {
     let (now, off) = (cfg::now(), utc_offset());
     let today = (now as i64 + off).div_euclid(86400);
     let mut p = Plan::load();
-    spend(&mut p, today, off);
-    codex(&mut p, now);
-    p.claude = claude();
+    let (c, old) = (Config::load(), std::mem::take(&mut p.meters));
+    let mut days = spend(today, off);
+    let mut all = vec![];
+    for (id, name, nation) in [("codex", "Codex", "OpenAI"), ("claude", "Claude", "Anthropic"), ("antigravity", "Antigravity", "Alphabet"), ("local", "Local models", "")] {
+        let was = old.iter().find(|m| m.id == id);
+        // If the usage cache cannot be read this time, yesterday's numbers are better than zeros.
+        let (usd, tokens) = match &mut days {
+            Some(d) => d.remove(id).unwrap_or_else(|| (vec![0.; 28], vec![0.; 28])),
+            None => was.map(|m| (m.usd.clone(), m.tokens.clone())).unwrap_or_else(|| (vec![0.; 28], vec![0.; 28])),
+        };
+        let mut m = Meter { id: id.into(), name: name.into(), nation: nation.into(), usd, tokens, ..Default::default() };
+        if id == "codex" {
+            m.windows.extend(codex(was.and_then(|m| m.windows.first()), now));
+            m.at = m.windows.first().and_then(|w| w.seen.last()).map_or(0., |s| s.0);
+        } else if let Some(x) = (id == "claude").then(claude).flatten() {
+            (m.windows, m.at) = (x.windows, x.at);
+        }
+        merge(&mut all, m, &old, now);
+    }
+    drop_ins(&c, today, now).into_iter().for_each(|m| merge(&mut all, m, &old, now));
+    all.retain(|m| !m.windows.is_empty() || m.tokens.iter().chain(&m.usd).any(|v| *v > 0.));
+    for m in &mut all {
+        if let Some(n) = c.names.get(&m.id) {
+            m.name.clone_from(n);
+        } else if m.name.is_empty() {
+            m.name.clone_from(&m.id);
+        }
+    }
+    p.meters = all;
     if now - p.git.at > 1200. {
         if let Some(g) = github(now, today) {
             p.git = g;
@@ -373,6 +521,24 @@ mod tests {
         assert!(!advise(10., Some(0.1), 168. * H, None, 84. * H, 0).warn);
         // An extra reset later than the regular one changes nothing.
         assert_eq!(advise(42., Some(6.), 168. * H, Some(200. * H), 7. * H, 0), a);
+    }
+    #[test]
+    fn a_new_subscription_is_one_json_file() {
+        let today = cfg::days_from_civil(2026, 12, 26);
+        let json = br#"{"id":"newai","name":"New AI","windows":[{"name":"month","used":61,"resets_at":2000000000,"hours":720}],
+            "days":{"2026-12-26":{"usd":2.5,"tokens":9000},"2026-12-24":{"usd":1}}}"#;
+        let now = today as f64 * 86400.;
+        let (mut all, old) = (vec![], vec![]);
+        merge(&mut all, drop_in(json, today, now).unwrap(), &old, now);
+        assert_eq!((all[0].usd[27], all[0].usd[25], all[0].tokens[27]), (2.5, 1., 9000.));
+        // A later, higher reading extends the same window's history
+        let (old, mut all) = (all, vec![]);
+        let mut later = drop_in(json, today, now + 60.).unwrap();
+        later.windows[0].used = 64.;
+        merge(&mut all, later, &old, now + 60.);
+        assert_eq!(all[0].windows[0].seen, [(now, 61.), (now + 60., 64.)]);
+        let p = Plan { meters: all, ..Default::default() };
+        assert_eq!(p.lead(&Config::default(), now, 0).unwrap().0.id, "newai");
     }
     #[test]
     fn pace_uses_recent_hours() {

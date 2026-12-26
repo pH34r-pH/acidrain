@@ -10,8 +10,7 @@ pub const GPU: usize = 2; // and 3
 pub const NET: usize = 4;
 pub const DISK: usize = 5;
 pub const FAULT: usize = 6;
-pub const T_CPU: usize = 7;
-pub const T_GPU: usize = 8; // and 9
+// 7 is the CPU's temperature, 8 and 9 the GPUs'
 const DAY: usize = 1440;
 /// min, median, max to use until enough history exists
 const GUESS: [[f32; 3]; N] = [
