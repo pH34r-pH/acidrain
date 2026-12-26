@@ -29,7 +29,7 @@ pub fn panels(side: usize) -> &'static [(Id, [f32; 4])] {
     if side == 0 {
         &[(Id::Clock, [0., 0., 700., 330.]), (Id::Apps, [0., 1300., 820., 140.]), (Id::Chat, [1860., 0., 700., 1440.])]
     } else {
-        &[(Id::Machine, [0., 0., 440., 700.]), (Id::Limits, [1720., 0., 840., 430.]), (Id::Act, [1840., 430., 720., 230.]), (Id::Git, [1860., 1230., 700., 210.])]
+        &[(Id::Machine, [0., 0., 440., 700.]), (Id::Limits, [1580., 0., 980., 450.]), (Id::Act, [1840., 450., 720., 230.]), (Id::Git, [1860., 1230., 700., 210.])]
     }
 }
 
@@ -206,93 +206,94 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             }
         }
         Id::Limits => {
-            let lead = w.p.lead(w.c, w.now, w.off);
-            match &lead {
-                Some((m, win, a)) => {
-                    let col = if a.warn { warn } else { s };
-                    // A limit read long ago says so, right beside the number
-                    let old = w.now - m.at;
-                    let name = if old > 1800. { format!("{} {}  {} old", m.name, win.name, plan::span(old / 3600.)) } else { format!("{} {}", m.name, win.name) };
-                    c.r(name, r, y0 + 44., 18., if old > 1800. { warn } else { DIM }, Rail);
-                    c.r(&*a.reset_note, r, y0 + 72., 18., DIM, Rail);
-                    c.r(&*a.head, r, y0 + 128., 32., if a.warn { warn } else { INK }, Head);
-                    c.r(&*a.detail, r, y0 + 162., 24., DIM, Text);
-                    let e = c.t(format!("{:.0}", win.used), x - 8., y0 + 160., 168., INK, Big);
-                    c.t("%", e + 6., y0 + 160., 56., DIM, Big);
-                    // Use since the reset, then where this pace lands
-                    let from = win.resets_at - win.hours * 3600.;
-                    let to = w.c.announced(&m.id, w.now).unwrap_or(win.resets_at).min(win.resets_at);
-                    let full = pw - 68.;
-                    let px = |t: f64| x + full * ((t - from) / (to - from).max(1.)).clamp(0., 1.) as f32;
-                    let py = |u: f64| y0 + 292. - 104. * (u / 100.) as f32;
-                    let mut line: Vec<(f32, f32)> = std::iter::once((x, py(0.))).chain(win.seen.iter().filter(|s| s.0 >= from).map(|s| (px(s.0), py(s.1)))).collect();
-                    line.push((px(w.now), py(win.used)));
-                    let mut area = line.clone();
-                    area.extend([(px(w.now), py(0.)), (x, py(0.))]);
-                    c.ops.push(Op::Area { pts: area, col: fade(col, 0x40) });
-                    c.ops.push(Op::Line { pts: line, col, w: 3. });
-                    // The projection bends flat where the allowance runs out.
-                    let rate = if to > w.now { (a.mark - win.used) / (to - w.now) } else { 0. };
-                    let dry = if a.mark >= 99.5 && a.pace > 0. { w.now + (100. - win.used) / a.pace * 3600. } else { w.now + (a.mark - win.used) / rate.max(1e-9) };
-                    c.ops.push(Op::Line { pts: vec![(px(w.now), py(win.used)), (px(dry.min(to)), py(a.mark)), (px(to), py(a.mark))], col: fade(col, 0x90), w: 1.5 });
-                    c.b(x, py(100.), full, 1., OFF);
-                    c.b(x, py(0.), full, 1., OFF);
-                    c.b(px(w.now) - 1., py(100.), 2., 104., fade(INK, 0x50));
+            // One row each, always in the same order, so a glance knows where to land
+            let all = &w.p.meters;
+            let shown = all.len().min(5);
+            let pitch = if shown > 4 { 78. } else { 96. };
+            for (i, m) in all.iter().take(shown).enumerate() {
+                let y = y0 + 12. + i as f32 * pitch;
+                if i > 0 {
+                    c.b(x, y - 4., r - x, 1., OFF);
                 }
-                None => {
-                    c.r("no limits yet", r, y0 + 46., 26., DIM, Text);
+                let name = c.fit(&m.name, 190., 28., Head);
+                c.t(name, x, y + 30., 28., INK, Head);
+                // Tokens per day, 28 days, on this meter's own scale
+                let bx = x + 548.;
+                let top = m.tokens.iter().copied().fold(1., f64::max);
+                for (d, v) in m.tokens.iter().enumerate().filter(|t| *t.1 > 0.) {
+                    let h = (54. * v / top).max(2.) as f32;
+                    c.b(bx + d as f32 * 4., y + 66. - h, 2.5, h, if d == 27 { INK } else { fade(s, 0xB0) });
+                }
+                c.b(bx, y + 66., 111., 1., OFF);
+                let main = m.main(w.now).and_then(|v| Some((v, plan::advice(m, v, w.c, w.now, w.off)?)));
+                let Some((win, a)) = main else {
+                    // No limit to run into: what it has done, and how long it has been quiet
+                    let quiet = m.tokens.iter().rev().position(|v| *v > 0.);
+                    c.r(plan::short(m.tokens.iter().sum()), x + 340., y + 62., 64., INK, Big);
+                    c.t("28d tokens", x, y + 54., 17., DIM, Rail);
+                    let head = match quiet {
+                        Some(0) => format!("{} today", plan::short(*m.tokens.last().unwrap_or(&0.))),
+                        Some(n) => format!("idle {n}d"),
+                        None => "idle".into(),
+                    };
+                    c.r(head, r, y + 32., 26., if quiet == Some(0) { INK } else { DIM }, Head);
+                    continue;
+                };
+                let col = if a.warn { warn } else { s };
+                // A limit read long ago says so, right beside the number
+                let old = w.now - m.at;
+                let note = if old > 1800. { format!("{} old", plan::span(old / 3600.)) } else { a.reset_note.clone() };
+                c.t(note, x, y + 54., 17., if old > 1800. { warn } else { DIM }, Rail);
+                if let Some(v) = m.windows.iter().filter(|v| v.resets_at > w.now && v.name != win.name).max_by(|a, b| a.used.total_cmp(&b.used)) {
+                    let bad = plan::advice(m, v, w.c, w.now, w.off).is_some_and(|a| a.warn);
+                    c.t(format!("{:.0}h {:.0}%", v.hours, v.used), x, y + 76., 17., if bad { warn } else { DIM }, Rail);
+                }
+                c.r("%", x + 340., y + 62., 30., DIM, Big);
+                c.r(format!("{:.0}", win.used), x + 312., y + 62., 64., if a.warn { warn } else { INK }, Big);
+                // Use since the reset, then where this pace lands
+                let (gx, full) = (x + 368., 152.);
+                let from = win.resets_at - win.hours * 3600.;
+                let to = w.c.announced(&m.id, w.now).unwrap_or(win.resets_at).min(win.resets_at);
+                let px = |t: f64| gx + full * ((t - from) / (to - from).max(1.)).clamp(0., 1.) as f32;
+                let py = |u: f64| y + 66. - 54. * (u / 100.) as f32;
+                let mut line: Vec<(f32, f32)> = std::iter::once((gx, py(0.))).chain(win.seen.iter().filter(|s| s.0 >= from).map(|s| (px(s.0), py(s.1)))).collect();
+                line.push((px(w.now), py(win.used)));
+                let mut area = line.clone();
+                area.extend([(px(w.now), py(0.)), (gx, py(0.))]);
+                c.ops.push(Op::Area { pts: area, col: fade(col, 0x40) });
+                c.ops.push(Op::Line { pts: line, col, w: 2.5 });
+                // The projection bends flat where the allowance runs out.
+                let rate = if to > w.now { (a.mark - win.used) / (to - w.now) } else { 0. };
+                let dry = if a.mark >= 99.5 && a.pace > 0. { w.now + (100. - win.used) / a.pace * 3600. } else { w.now + (a.mark - win.used) / rate.max(1e-9) };
+                c.ops.push(Op::Line { pts: vec![(px(w.now), py(win.used)), (px(dry.min(to)), py(a.mark)), (px(to), py(a.mark))], col: fade(col, 0x90), w: 1.5 });
+                c.b(gx, py(100.), full, 1., OFF);
+                c.b(gx, py(0.), full, 1., OFF);
+                c.r(&*a.head, r, y + 32., 26., if a.warn { warn } else { INK }, Head);
+                let detail = c.fit(&a.detail, 238., 19., Text);
+                c.r(detail, r, y + 60., 19., DIM, Text);
+            }
+            // What it all would cost at API prices, per day
+            let y = y0 + 12. + shown as f32 * pitch + 28.;
+            let day = |d: usize| all.iter().map(|m| m.usd.get(d).copied().unwrap_or(0.)).sum::<f64>();
+            if shown == 0 {
+                c.r("no usage yet", r, y0 + 46., 26., DIM, Text);
+            } else if (0..28).any(|d| day(d) > 0.) {
+                c.b(x, y - 32., r - x, 1., OFF);
+                c.t("$/day", x, y, 17., DIM, Rail);
+                let mut at = x + 368.;
+                for n in SPANS {
+                    let v = (28 - n..28).map(day).sum::<f64>() / n as f64;
+                    let e = c.t(format!("{n}d"), at, y, 17., DIM, Rail) + 6.;
+                    c.t(format!("${}", thousands(v.round() as u32)), e, y, 22., INK, Text);
+                    at += 138.;
                 }
             }
-            // Everything else with a limit, one line each: the ones in trouble first
-            let is_lead = |m: &plan::Meter, n: &str| lead.as_ref().is_some_and(|l| l.0.id == m.id && l.1.name == n);
-            let mut rows: Vec<(String, f32, bool)> = vec![];
-            for m in &w.p.meters {
-                for v in m.windows.iter().filter(|v| v.resets_at > w.now && !is_lead(m, &v.name)) {
-                    let warn = plan::advice(m, v, w.c, w.now, w.off).is_some_and(|a| a.warn);
-                    // A window that names its own model says more than the subscription does.
-                    let name = if v.name.contains(' ') && !v.name.starts_with(char::is_numeric) { v.name.clone() } else { format!("{} {}", m.name, v.name) };
-                    rows.push((name, v.used as f32 / 100., warn));
-                }
-            }
-            rows.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
-            for (i, (name, used, bad)) in rows.iter().take(3).enumerate() {
-                let y = y0 + 338. + i as f32 * 34.;
-                let name = c.fit(name, 210., 18., Rail);
-                c.t(name, x, y, 18., if *bad { warn } else { DIM }, Rail);
-                c.b(x + 224., y - 9., 90., 3., OFF);
-                c.b(x + 224., y - 9., 90. * used, 3., if *bad { warn } else { s });
-            }
-            // Burn: 28 days as thin columns, split by who gets paid
-            let tones = [s, fade(DIM, 0xD0), fade(s, 0x70), fade(DIM, 0x70), INK];
-            let paid: Vec<_> = w.p.meters.iter().filter(|m| m.usd.iter().any(|v| *v > 0.)).take(5).collect();
-            let bx = x0 + 400.;
-            let day = |d: usize| paid.iter().map(|m| m.usd.get(d).copied().unwrap_or(0.)).sum::<f64>();
-            let top = (0..28).map(day).fold(1., f64::max);
-            for d in 0..28 {
-                let mut y = y0 + 372.;
-                for (m, col) in paid.iter().zip(tones) {
-                    let h = (m.usd.get(d).copied().unwrap_or(0.) / top * 62.) as f32;
-                    y -= h;
-                    c.b(bx + d as f32 * (r - bx) / 28., y, 5., h, col);
-                }
-            }
-            let mut at = bx;
-            for n in SPANS {
-                let v = (28 - n..28).map(day).sum::<f64>() / n as f64;
-                let e = c.t(format!("{n}d"), at, y0 + 406., 17., DIM, Rail) + 5.;
-                c.t(format!("${}", thousands(v.round() as u32)), e, y0 + 406., 22., INK, Text);
-                at += (r - bx) / 4.;
+            if all.len() > shown {
+                c.t(format!("+{} more", all.len() - shown), x + 120., y, 17., warn, Rail);
             }
         }
         Id::Act => {
             let mut v: Vec<(&str, String, bool)> = vec![];
-            for m in &w.p.meters {
-                for win in &m.windows {
-                    if let Some(a) = plan::advice(m, win, w.c, w.now, w.off).filter(|a| a.warn) {
-                        v.push((&m.name, a.head, true));
-                    }
-                }
-            }
             if low_memory(w.s) {
                 let who = w.s.top_mem.iter().find(|m| m.0 != "Memory Compression").map_or(String::new(), |m| format!("   {} {}", m.0, gb(m.1)));
                 v.push(("RAM", format!("{}{who}", gb(w.s.mem_free)), true));

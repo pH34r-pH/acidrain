@@ -34,6 +34,12 @@ pub struct Meter {
     pub usd: Vec<f64>,
     pub tokens: Vec<f64>,
 }
+impl Meter {
+    /// The longest allowance still running. It is the one to plan around.
+    pub fn main(&self, now: f64) -> Option<&Window> {
+        self.windows.iter().filter(|w| w.resets_at > now).max_by(|a, b| a.hours.total_cmp(&b.hours))
+    }
+}
 /// A limit that refills, such as a 5-hour or weekly allowance.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
@@ -61,14 +67,6 @@ pub struct Git {
 }
 
 impl Plan {
-    /// The limit that matters most: one with an extra reset coming, then one in trouble, then the fullest.
-    pub fn lead(&self, c: &Config, now: f64, off: i64) -> Option<(&Meter, &Window, Advice)> {
-        let all = self.meters.iter().flat_map(|m| m.windows.iter().map(move |w| (m, w)));
-        all.filter_map(|(m, w)| Some((m, w, advice(m, w, c, now, off)?))).max_by(|a, b| {
-            let rank = |x: &(&Meter, &Window, Advice)| (c.announced(&x.0.id, now).is_some_and(|t| t < x.1.resets_at), x.2.warn);
-            rank(a).cmp(&rank(b)).then(a.1.used.total_cmp(&b.1.used))
-        })
-    }
     pub fn path() -> PathBuf {
         cfg::dir().join("plan.json")
     }
@@ -84,11 +82,16 @@ pub fn utc_offset() -> i64 {
     ((s(l) - s(u)) as f64 / 15.).round() as i64 * 900
 }
 
-/// Percent per hour over the last three hours, or since the window began when there is less than that.
+/// Percent per hour over the last three hours. With less history than that, since the first reading if it is an
+/// hour old, and otherwise the average since the window began.
 pub fn pace(points: &[(f64, f64)], window_start: f64, now: f64) -> Option<f64> {
     let last = points.last()?;
-    let from = (now - 3. * 3600.).max(window_start);
-    let base = points.iter().rev().find(|p| p.0 <= from).map_or(0., |p| p.1);
+    let recent = now - 3. * 3600.;
+    let (from, base) = match (points.iter().rev().find(|p| p.0 <= recent), points[0]) {
+        (Some(p), _) => (recent, p.1),
+        (None, first) if window_start < recent && now - first.0 >= 3600. => first,
+        _ => (window_start, 0.),
+    };
     let hours = (now - from) / 3600.;
     (hours > 0.25).then(|| ((last.1 - base) / hours).max(0.))
 }
@@ -103,6 +106,11 @@ pub struct Advice {
     /// percent per hour
     pub pace: f64,
     pub reset_note: String,
+}
+/// 9.8M, 4.7B
+pub fn short(n: f64) -> String {
+    let (v, unit) = [(1e9, "B"), (1e6, "M"), (1e3, "K")].into_iter().find(|u| n >= u.0).map_or((n, ""), |u| (n / u.0, u.1));
+    if v < 10. && !unit.is_empty() { format!("{v:.1}{unit}") } else { format!("{v:.0}{unit}") }
 }
 pub fn span(h: f64) -> String {
     if h < 1. {
@@ -135,7 +143,7 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
         };
         return Advice {
             head,
-            detail: format!("need {need:.1}%/h, running {p:.1}%/h"),
+            detail: format!("need {need:.1}, running {p:.1}%/h"),
             warn,
             mark: land,
             pace: p,
@@ -153,7 +161,7 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
     };
     Advice {
         head,
-        detail: format!("running {p:.1}%/h, safe is {:.1}%/h", left / h.max(0.05)),
+        detail: if left < 0.5 { String::new() } else { format!("safe {:.1}, running {p:.1}%/h", left / h.max(0.05)) },
         warn,
         mark: (used + p * h).min(100.),
         pace: p,
@@ -247,15 +255,12 @@ fn spend(today: i64, off: i64) -> Option<Days> {
     let file = std::fs::read_dir(&t3).ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("usage-scan-cache-")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?.path();
     let c: Cache = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let r: Rates = serde_json::from_slice(&std::fs::read(t3.join("usage-model-rates.json")).ok()?).ok()?;
-    let price: Vec<Option<[f64; 4]>> = c
-        .models
-        .iter()
-        .map(|m| {
-            let x = ["", "openai/", "anthropic/", "gemini/"].iter().find_map(|p| r.document.get(&format!("{p}{m}")))?;
-            let i = x.input_cost_per_token?;
-            Some([i, x.cache_read_input_token_cost.unwrap_or(i), x.cache_creation_input_token_cost.unwrap_or(i), x.output_cost_per_token.unwrap_or(0.)])
-        })
-        .collect();
+    let rate = |m: &str| {
+        let x = ["", "openai/", "anthropic/", "gemini/"].iter().find_map(|p| r.document.get(&format!("{p}{m}")))?;
+        let i = x.input_cost_per_token?;
+        Some([i, x.cache_read_input_token_cost.unwrap_or(i), x.cache_creation_input_token_cost.unwrap_or(i), x.output_cost_per_token.unwrap_or(0.)])
+    };
+    let price: Vec<Option<[f64; 4]>> = c.models.iter().map(|m| rate(m)).collect();
     let (mut seen, mut out) = (HashSet::new(), Days::new());
     for row in c.files.values().flat_map(|f| &f.r) {
         let ago = today - (row.t as i64 / 1000 + off).div_euclid(86400);
@@ -270,6 +275,31 @@ fn spend(today: i64, off: i64) -> Option<Days> {
             d.0[day] += row.tok.iter().zip(p).map(|(a, b)| a * b).sum::<f64>();
         }
         d.1[day] += row.tok.iter().sum::<f64>();
+    }
+    // The scan covers sessions outside T3 too, but not every provider, and it can lag. T3's record of each turn
+    // fills in. Both count the same work, so each day takes the fuller one, never the sum.
+    let mut turns = Days::new();
+    for t in crate::t3::turns(&t3.join("statev2.sqlite")).unwrap_or_default() {
+        let ago = today - (t.at as i64 + off).div_euclid(86400);
+        if !(0..28).contains(&ago) {
+            continue;
+        }
+        let id = match t.driver.as_str() {
+            "codex" => "codex",
+            "claudeAgent" => "claude",
+            "antigravity" => "antigravity",
+            _ => "local",
+        };
+        let d = turns.entry(id).or_insert_with(|| (vec![0.; 28], vec![0.; 28]));
+        let day = 27 - ago as usize;
+        d.0[day] += rate(&t.model).map_or(0., |p| t.tok.iter().zip(p).map(|(a, b)| a * b).sum::<f64>());
+        d.1[day] += t.tok.iter().sum::<f64>();
+    }
+    for (id, t) in turns {
+        let d = out.entry(id).or_insert_with(|| (vec![0.; 28], vec![0.; 28]));
+        for i in (0..28).filter(|i| t.1[*i] > d.1[*i]).collect::<Vec<_>>() {
+            (d.0[i], d.1[i]) = (t.0[i], t.1[i]);
+        }
     }
     Some(out)
 }
@@ -320,14 +350,23 @@ fn codex(old: Option<&Window>, now: f64) -> Option<(Window, f64)> {
     Some((Window { name: "week".into(), used: last.1, resets_at: last.2, hours: last.3, seen: keep }, last.0))
 }
 
+/// Claude Code keeps its last reading of the plan's limits in its settings file.
 fn claude() -> Option<Meter> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cfg::dir().join("claude-limits.json")).ok()?).ok()?;
+    claude_limits(&std::fs::read(cfg::home().join(".claude.json")).ok()?)
+}
+fn claude_limits(json: &[u8]) -> Option<Meter> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct File {
+        cached_usage_utilization: serde_json::Value,
+    }
+    let v = serde_json::from_slice::<File>(json).ok()?.cached_usage_utilization;
     let w = |k: &str, name: &str, hours: f64| {
-        let x = &v["rate_limits"][k];
-        let r = x["resets_at"].as_f64().or_else(|| x["resets_at"].as_str().and_then(cfg::parse_time))?;
-        Some(Window { name: name.into(), used: x["used_percentage"].as_f64()?, resets_at: r, hours, seen: vec![] })
+        let x = &v["utilization"][k];
+        let used = x["utilization_precise"].as_f64().or(x["utilization"].as_f64())?;
+        Some(Window { name: name.into(), used, resets_at: x["resets_at"].as_str().and_then(cfg::parse_time)?, hours, seen: vec![] })
     };
-    Some(Meter { at: v["at"].as_f64()?, windows: [w("five_hour", "5 hour", 5.), w("seven_day", "week", 168.)].into_iter().flatten().collect(), ..Default::default() })
+    Some(Meter { at: v["fetchedAtMs"].as_f64()? / 1000., windows: [w("seven_day", "week", 168.), w("five_hour", "5 hour", 5.)].into_iter().flatten().collect(), ..Default::default() })
 }
 
 /// What a drop-in file or command provides. See README, "Add a meter".
@@ -500,7 +539,8 @@ pub fn collect() {
         merge(&mut all, m, &old, now);
     }
     drop_ins(&c, today, now).into_iter().for_each(|m| merge(&mut all, m, &old, now));
-    all.retain(|m| !m.windows.is_empty() || m.tokens.iter().chain(&m.usd).any(|v| *v > 0.));
+    // Anything the user has named stays in view, even when idle.
+    all.retain(|m| c.names.contains_key(&m.id) || !m.windows.is_empty() || m.tokens.iter().chain(&m.usd).any(|v| *v > 0.));
     for m in &mut all {
         if let Some(n) = c.names.get(&m.id) {
             m.name.clone_from(n);
@@ -532,7 +572,7 @@ mod tests {
         // 42% used, 14 hours to an extra reset, so 4.1%/h is needed.
         let slow = advise(42., Some(2.), 160. * H, Some(24. * H), 10. * H, 0);
         assert!(slow.warn && slow.head == "30% unused" && slow.mark == 70., "{slow:?}");
-        assert!(slow.detail.starts_with("need 4.1%/h"));
+        assert!(slow.detail.starts_with("need 4.1, "));
         let fast = advise(42., Some(8.), 160. * H, Some(24. * H), 10. * H, 0);
         assert!(!fast.warn && fast.head == "dry 17:15", "{fast:?}");
     }
@@ -560,7 +600,7 @@ mod tests {
         merge(&mut all, later, &old, now + 60.);
         assert_eq!(all[0].windows[0].seen, [(now, 61.), (now + 60., 64.)]);
         let p = Plan { meters: all, ..Default::default() };
-        assert_eq!(p.lead(&Config::default(), now, 0).unwrap().0.id, "newai");
+        assert!(advice(&p.meters[0], p.meters[0].main(now).unwrap(), &Config::default(), now, 0).is_some());
     }
     #[test]
     fn reads_antigravity_quota() {
@@ -571,9 +611,21 @@ mod tests {
         assert_eq!(m.windows.iter().map(|w| (w.name.as_str(), w.used.round(), w.hours)).collect::<Vec<_>>(), [("Gemini week", 75., 168.), ("Gemini 5 hour", 3., 5.)]);
     }
     #[test]
+    fn reads_claude_limits() {
+        let json = br#"{"other":1,"cachedUsageUtilization":{"fetchedAtMs":5000,"utilization":{
+            "five_hour":{"utilization":41,"utilization_precise":40.4,"resets_at":"2026-12-26T12:00:00+00:00"},
+            "seven_day":{"utilization":94,"resets_at":"2026-12-28T21:00:00+00:00"},"seven_day_opus":null}}}"#;
+        let m = claude_limits(json).unwrap();
+        assert_eq!((m.at, m.main(0.).unwrap().used, m.windows[1].used), (5., 94., 40.4));
+        assert!(claude_limits(b"{}").is_none());
+    }
+    #[test]
     fn pace_uses_recent_hours() {
         let p = [(1. * H, 10.), (7. * H, 20.), (9.5 * H, 44.)];
         assert_eq!(pace(&p, 0., 10. * H), Some(8.));
         assert_eq!(pace(&p[..1], 0., 2. * H), Some(5.));
+        // One fresh reading late in a long window is not a burst
+        assert_eq!(pace(&[(100. * H, 90.)], 0., 100. * H), Some(0.9));
+        assert_eq!(pace(&[(98. * H, 90.), (99. * H, 92.)], 0., 100. * H), Some(1.));
     }
 }

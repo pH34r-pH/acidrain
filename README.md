@@ -44,8 +44,8 @@ A part takes the warning color when it runs hot or memory runs low. The faint sh
 
 ## The panels
 
-- **Limits**, for every meter you have. The big one is the one that needs you most, with its use since the reset and where this pace lands. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
-- **Burn per day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
+- **Usage**, one row per meter: percent used, use since the reset and where this pace lands, and tokens per day for 28 days. A meter with no limit shows its tokens. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
+- **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed.
 - **Machine.** Each strip is today's range, with ghosts of the mean, median and mode, and a block for now.
 - **Act on.** Only things that need you.
@@ -59,8 +59,8 @@ Panels fill in from what you have. Nothing here needs an API key.
 |---|---|
 | Codex limit | Codex CLI or app, which logs limits locally |
 | Antigravity limits | The [`agy`](https://antigravity.google) command, signed in |
-| Claude limit | [`extras/claude-statusline.py`](extras/claude-statusline.py) as your status line |
-| Burn per day | [T3 Code](https://t3.codes), whose local usage cache it reads |
+| Claude limit | Claude Code, which keeps its last reading in `~/.claude.json` |
+| Tokens and $/day | [T3 Code](https://t3.codes), whose local database and usage scan it reads |
 | GitHub | [`gh`](https://cli.github.com), signed in |
 | GPU | An NVIDIA card |
 | CPU temperature | An AMD CPU with Radeon graphics, whose sensor sits in the same package |
@@ -122,7 +122,7 @@ Built for two 2560x1440 monitors. Other 16:9 sizes scale. A third monitor repeat
 
 ## Code
 
-`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` renders the scene without touching your desktop.
+`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `t3.rs` T3 Code's database. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` renders the scene without touching your desktop.
 
 ## Credits
 

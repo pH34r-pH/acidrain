@@ -13,6 +13,7 @@ mod plan;
 mod scene;
 mod skin;
 mod sys;
+mod t3;
 mod world;
 
 use cfg::Config;
