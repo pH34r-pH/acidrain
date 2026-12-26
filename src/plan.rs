@@ -1,0 +1,383 @@
+//! Planning numbers: AI limits and spend, GitHub activity.
+//! `collect()` runs in a short-lived second process, so the big log files never sit in the wallpaper's memory.
+//! It reads token counts and limit percentages only, not prompts or replies.
+use crate::cfg::{self, civil, Config};
+use serde::de::{Deserializer, IgnoredAny};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+
+pub const SPANS: [usize; 4] = [3, 7, 14, 28];
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Plan {
+    pub at: f64,
+    /// API-price value per day, oldest first, 28 days
+    pub usd_codex: Vec<f64>,
+    pub usd_claude: Vec<f64>,
+    /// (time, percent used) readings within the current window
+    pub codex: Vec<(f64, f64)>,
+    pub codex_reset: f64,
+    pub codex_window_h: f64,
+    pub claude: Option<Claude>,
+    pub git: Git,
+}
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Claude {
+    pub at: f64,
+    /// (percent used, resets at)
+    pub five_hour: Option<(f64, f64)>,
+    pub seven_day: Option<(f64, f64)>,
+}
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Git {
+    pub at: f64,
+    pub days: Vec<u32>,
+    /// Commits, issues, pull requests and reviews since January 1, private ones included
+    pub contributions_year: u32,
+    pub private_year: u32,
+    pub open: u32,
+    pub opened: [u32; 4],
+    pub closed: [u32; 4],
+}
+
+impl Plan {
+    pub fn path() -> PathBuf {
+        cfg::dir().join("plan.json")
+    }
+    pub fn load() -> Plan {
+        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+}
+
+pub fn utc_offset() -> i64 {
+    let (l, u) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    let s = |t: windows::Win32::Foundation::SYSTEMTIME| cfg::days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 1440 + t.wHour as i64 * 60 + t.wMinute as i64;
+    // Offsets are whole quarter hours; rounding hides a minute tick between the two calls.
+    ((s(l) - s(u)) as f64 / 15.).round() as i64 * 900
+}
+
+/// Percent per hour over the last three hours, or since the window began when there is less than that.
+pub fn pace(points: &[(f64, f64)], window_start: f64, now: f64) -> Option<f64> {
+    let last = points.last()?;
+    let from = (now - 3. * 3600.).max(window_start);
+    let base = points.iter().rev().find(|p| p.0 <= from).map_or(0., |p| p.1);
+    let hours = (now - from) / 3600.;
+    (hours > 0.25).then(|| ((last.1 - base) / hours).max(0.))
+}
+
+#[derive(PartialEq, Debug)]
+pub struct Advice {
+    pub head: String,
+    pub detail: String,
+    pub warn: bool,
+    /// Where the white mark goes on the bar, and what it means
+    pub mark: f64,
+    pub mark_note: String,
+    pub reset_note: String,
+}
+pub fn span(h: f64) -> String {
+    if h < 1. {
+        format!("{:.0} min", (h * 60.).max(0.))
+    } else if h < 48. {
+        format!("{h:.0}h")
+    } else {
+        format!("{:.1} days", h / 24.)
+    }
+}
+fn clock(t: f64, off: i64) -> String {
+    let s = (t as i64 + off).rem_euclid(86400);
+    format!("{:02}:{:02}", s / 3600, s / 60 % 60)
+}
+/// Two opposite goals: make a normal window last, or leave nothing unused before an announced reset.
+pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64>, now: f64, off: i64) -> Advice {
+    let left = (100. - used).max(0.);
+    let p = pace.unwrap_or(0.);
+    if let Some(t) = announced.filter(|t| *t < official) {
+        let h = (t - now) / 3600.;
+        let land = (used + p * h).min(100.);
+        let unused = 100. - land;
+        let need = left / h.max(0.05);
+        let (head, warn) = if left <= 0. {
+            ("Fully used".into(), false)
+        } else if unused < 1. {
+            (format!("On track, empty by {}", clock(now + left / p * 3600., off)), false)
+        } else {
+            (format!("Speed up: {unused:.0}% would be lost"), true)
+        };
+        return Advice {
+            head,
+            detail: format!("need {need:.1}%/h, running {p:.1}%/h"),
+            warn,
+            mark: land,
+            mark_note: format!("Dim cells: where this pace lands by {}", clock(t, off)),
+            reset_note: format!("extra reset {}, in {}", clock(t, off), span(h)),
+        };
+    }
+    let h = (official - now) / 3600.;
+    let dry = if p > 0. { left / p } else { f64::INFINITY };
+    let (head, warn) = if left <= 0. {
+        ("Used up".into(), true)
+    } else if dry < h {
+        (format!("Empty in {}", span(dry)), true)
+    } else {
+        ("Lasts until reset".into(), false)
+    };
+    Advice {
+        head,
+        detail: format!("running {p:.1}%/h, safe is {:.1}%/h", left / h.max(0.05)),
+        warn,
+        mark: (used + p * h).min(100.),
+        mark_note: "Dim cells: where this pace lands by the reset".into(),
+        reset_note: format!("resets in {}", span(h)),
+    }
+}
+pub fn codex_advice(p: &Plan, c: &Config, now: f64, off: i64) -> Option<(f64, Advice)> {
+    let used = p.codex.last()?.1;
+    if p.codex_reset <= now {
+        return None; // the reading is from a window that has ended
+    }
+    let start = p.codex_reset - p.codex_window_h * 3600.;
+    Some((used, advise(used, pace(&p.codex, start, now), p.codex_reset, c.announced("codex", now), now, off)))
+}
+
+// ---- collector ----
+
+#[derive(Deserialize)]
+struct Cache {
+    files: HashMap<String, CacheFile>,
+    models: Vec<String>,
+}
+#[derive(Deserialize)]
+struct CacheFile {
+    r: Vec<Row>,
+}
+/// time, model, session, fresh input, cache read, cache write, output, (unused), request id, ...
+struct Row {
+    t: f64,
+    model: usize,
+    tok: [f64; 4],
+    id: u64,
+}
+impl<'de> Deserialize<'de> for Row {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Row, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Row;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a usage row")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<Row, A::Error> {
+                let miss = || serde::de::Error::custom("short row");
+                let t = s.next_element()?.ok_or_else(miss)?;
+                let model = s.next_element()?.ok_or_else(miss)?;
+                s.next_element::<IgnoredAny>()?;
+                let mut tok = [0.; 4];
+                for k in &mut tok {
+                    *k = s.next_element::<Option<f64>>()?.flatten().unwrap_or(0.);
+                }
+                s.next_element::<IgnoredAny>()?;
+                let id: Option<String> = s.next_element::<Option<String>>()?.flatten();
+                while s.next_element::<IgnoredAny>()?.is_some() {}
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                match id {
+                    Some(i) => i.hash(&mut h),
+                    None => (t as u64, tok.map(|x| x as u64)).hash(&mut h),
+                }
+                Ok(Row { t, model, tok, id: h.finish() })
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+#[derive(Deserialize)]
+struct Rates {
+    document: HashMap<String, Rate>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Rate {
+    input_cost_per_token: Option<f64>,
+    cache_read_input_token_cost: Option<f64>,
+    cache_creation_input_token_cost: Option<f64>,
+    output_cost_per_token: Option<f64>,
+}
+
+fn spend(plan: &mut Plan, today: i64, off: i64) -> Option<()> {
+    let t3 = cfg::home().join(".t3/userdata");
+    // The cache file name carries a version, so take the newest.
+    let file = std::fs::read_dir(&t3).ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("usage-scan-cache-")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?.path();
+    let c: Cache = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let r: Rates = serde_json::from_slice(&std::fs::read(t3.join("usage-model-rates.json")).ok()?).ok()?;
+    let price: Vec<Option<(bool, [f64; 4])>> = c
+        .models
+        .iter()
+        .map(|m| {
+            let x = ["", "openai/", "anthropic/"].iter().find_map(|p| r.document.get(&format!("{p}{m}")))?;
+            let i = x.input_cost_per_token?;
+            Some((m.starts_with("claude"), [i, x.cache_read_input_token_cost.unwrap_or(i), x.cache_creation_input_token_cost.unwrap_or(i), x.output_cost_per_token.unwrap_or(0.)]))
+        })
+        .collect();
+    let (mut seen, mut codex, mut claude) = (HashSet::new(), vec![0.; 28], vec![0.; 28]);
+    for row in c.files.values().flat_map(|f| &f.r) {
+        let ago = today - (row.t as i64 / 1000 + off).div_euclid(86400);
+        // Forked sessions repeat rows, so each request counts once.
+        if !(0..28).contains(&ago) || !seen.insert(row.id) {
+            continue;
+        }
+        if let Some(Some((is_claude, p))) = price.get(row.model) {
+            let v: f64 = row.tok.iter().zip(p).map(|(a, b)| a * b).sum();
+            let days = if *is_claude { &mut claude } else { &mut codex };
+            days[27 - ago as usize] += v;
+        }
+    }
+    (plan.usd_codex, plan.usd_claude) = (codex, claude);
+    Some(())
+}
+
+fn walk(d: &Path, newer: f64, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_dir() {
+            walk(&e.path(), newer, out);
+        } else if m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).is_some_and(|t| t.as_secs_f64() > newer) {
+            out.push(e.path());
+        }
+    }
+}
+fn codex(plan: &mut Plan, now: f64) {
+    let mut files = vec![];
+    walk(&cfg::home().join(".codex/sessions"), now - 86400., &mut files);
+    // Keep earlier readings: a busy session's tail may no longer reach back to them.
+    let mut pts: Vec<(f64, f64, f64, f64)> = plan.codex.iter().map(|p| (p.0, p.1, plan.codex_reset, plan.codex_window_h)).collect();
+    for f in files {
+        let Ok(mut fh) = std::fs::File::open(&f) else { continue };
+        let len = fh.metadata().map_or(0, |m| m.len());
+        let _ = fh.seek(SeekFrom::Start(len.saturating_sub(8 << 20)));
+        let mut b = vec![];
+        let _ = fh.take(9 << 20).read_to_end(&mut b);
+        for line in String::from_utf8_lossy(&b).lines().filter(|l| l.contains("\"rate_limits\"")) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let l = &v["payload"]["rate_limits"];
+            if l["limit_id"].as_str().unwrap_or("codex") != "codex" {
+                continue;
+            }
+            let p = &l["primary"];
+            if let (Some(t), Some(u), Some(r), Some(w)) = (v["timestamp"].as_str().and_then(cfg::parse_time), p["used_percent"].as_f64(), p["resets_at"].as_f64(), p["window_minutes"].as_f64()) {
+                pts.push((t, u, r, w / 60.));
+            }
+        }
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Some(last) = pts.last().copied() else { return };
+    let mut keep: Vec<(f64, f64)> = vec![];
+    for p in pts.iter().filter(|p| (p.2 - last.2).abs() < 3600.) {
+        match keep.last() {
+            Some(k) if p.1 <= k.1 => {}
+            _ => keep.push((p.0, p.1)),
+        }
+    }
+    (plan.codex, plan.codex_reset, plan.codex_window_h) = (keep, last.2, last.3);
+}
+
+fn claude() -> Option<Claude> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(cfg::dir().join("claude-limits.json")).ok()?).ok()?;
+    let w = |k: &str| {
+        let x = &v["rate_limits"][k];
+        let r = x["resets_at"].as_f64().or_else(|| x["resets_at"].as_str().and_then(cfg::parse_time))?;
+        Some((x["used_percentage"].as_f64()?, r))
+    };
+    Some(Claude { at: v["at"].as_f64()?, five_hour: w("five_hour"), seven_day: w("seven_day") })
+}
+
+fn gh(args: &[&str]) -> Option<serde_json::Value> {
+    let o = std::process::Command::new("gh").args(args).creation_flags(0x08000000).output().ok()?;
+    o.status.success().then(|| serde_json::from_slice(&o.stdout).ok()).flatten()
+}
+fn github(now: f64, today: i64) -> Option<Git> {
+    let day = |n: i64| {
+        let (y, m, d) = civil(today - n);
+        format!("{y}-{m:02}-{d:02}")
+    };
+    let mut q = "query($since:DateTime!){viewer{contributionsCollection{contributionCalendar{weeks{contributionDays{contributionCount}}}}\
+                 year:contributionsCollection(from:$since){restrictedContributionsCount contributionCalendar{totalContributions}}}\
+                 open:search(query:\"is:issue is:open user:@me\",type:ISSUE,first:0){issueCount}"
+        .to_string();
+    for n in SPANS {
+        for (k, f) in [("o", "created"), ("c", "closed")] {
+            q += &format!(" {k}{n}:search(query:\"is:issue user:@me {f}:>={}\",type:ISSUE,first:0){{issueCount}}", day(n as i64 - 1));
+        }
+    }
+    let since = format!("since={}-01-01T00:00:00Z", civil(today).0);
+    let v = gh(&["api", "graphql", "-f", &format!("query={q}}}"), "-f", &since])?;
+    let d = &v["data"];
+    let cal = &d["viewer"]["contributionsCollection"]["contributionCalendar"];
+    let days: Vec<u32> = cal["weeks"].as_array()?.iter().flat_map(|w| w["contributionDays"].as_array().into_iter().flatten()).filter_map(|x| x["contributionCount"].as_u64()).map(|x| x as u32).collect();
+    let n = |k: String| d[&k]["issueCount"].as_u64().unwrap_or(0) as u32;
+    let year = &d["viewer"]["year"];
+    Some(Git {
+        at: now,
+        days: days[days.len().saturating_sub(28)..].to_vec(),
+        contributions_year: year["contributionCalendar"]["totalContributions"].as_u64()? as u32,
+        private_year: year["restrictedContributionsCount"].as_u64().unwrap_or(0) as u32,
+        open: n("open".into()),
+        opened: SPANS.map(|s| n(format!("o{s}"))),
+        closed: SPANS.map(|s| n(format!("c{s}"))),
+    })
+}
+
+pub fn collect() {
+    let (now, off) = (cfg::now(), utc_offset());
+    let today = (now as i64 + off).div_euclid(86400);
+    let mut p = Plan::load();
+    spend(&mut p, today, off);
+    codex(&mut p, now);
+    p.claude = claude();
+    if now - p.git.at > 1200. {
+        if let Some(g) = github(now, today) {
+            p.git = g;
+        }
+    }
+    p.at = now;
+    if let Ok(s) = serde_json::to_vec(&p) {
+        let tmp = Plan::path().with_extension("tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(tmp, Plan::path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const H: f64 = 3600.;
+    #[test]
+    fn burn_mode_wants_everything_used() {
+        // 42% used, 14 hours to an extra reset, so 4.1%/h is needed.
+        let slow = advise(42., Some(2.), 160. * H, Some(24. * H), 10. * H, 0);
+        assert!(slow.warn && slow.head == "Speed up: 30% would be lost" && slow.mark == 70., "{slow:?}");
+        assert!(slow.detail.starts_with("need 4.1%/h"));
+        let fast = advise(42., Some(8.), 160. * H, Some(24. * H), 10. * H, 0);
+        assert!(!fast.warn && fast.head == "On track, empty by 17:15", "{fast:?}");
+    }
+    #[test]
+    fn normal_mode_wants_it_to_last() {
+        let a = advise(42., Some(6.), 168. * H, None, 7. * H, 0);
+        assert!(a.warn && a.head == "Empty in 10h", "{a:?}");
+        assert!(!advise(10., Some(0.1), 168. * H, None, 84. * H, 0).warn);
+        // An extra reset later than the regular one changes nothing.
+        assert_eq!(advise(42., Some(6.), 168. * H, Some(200. * H), 7. * H, 0), a);
+    }
+    #[test]
+    fn pace_uses_recent_hours() {
+        let p = [(1. * H, 10.), (7. * H, 20.), (9.5 * H, 44.)];
+        assert_eq!(pace(&p, 0., 10. * H), Some(8.));
+        assert_eq!(pace(&p[..1], 0., 2. * H), Some(5.));
+    }
+}

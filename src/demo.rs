@@ -1,0 +1,70 @@
+//! Invented numbers for screenshots and for trying the scene without any accounts.
+use crate::cfg::{self, Config};
+use crate::hist::{self, Hist};
+use crate::plan::{Claude, Git, Plan};
+use crate::sys::{Disk, Gpu, Stats};
+
+#[allow(clippy::field_reassign_with_default)]
+pub fn world() -> (Config, Plan, Hist, Stats) {
+    let now = cfg::now();
+    let wobble = |i: usize, k: f32| ((i as f32 * k).sin() + (i as f32 * k * 2.7 + 1.).sin() * 0.5) / 1.5;
+    let c = Config { twitch: "your_channel".into(), ..Default::default() };
+    let p = Plan {
+        at: now,
+        usd_codex: (0..28).map(|i| 14. + 9. * wobble(i, 0.8) as f64).collect(),
+        usd_claude: (0..28).map(|i| 9. + 5. * wobble(i, 1.1) as f64).collect(),
+        codex: vec![(now - 40. * 3600., 0.), (now - 3. * 3600., 31.), (now - 600., 34.)],
+        codex_reset: now + 128. * 3600.,
+        codex_window_h: 168.,
+        claude: Some(Claude { at: now - 300., five_hour: Some((22., now + 7200.)), seven_day: Some((48., now + 260000.)) }),
+        git: Git {
+            at: now,
+            days: (0..28).map(|i| (12. + 11. * wobble(i, 1.3)).max(0.) as u32).collect(),
+            contributions_year: 1630,
+            private_year: 710,
+            open: 42,
+            opened: [6, 11, 19, 37],
+            closed: [4, 14, 25, 40],
+        },
+    };
+    let mut h = Hist::default();
+    let minute = (now / 60.) as u32;
+    for i in 0..1441usize {
+        let day = 0.5 + 0.5 * (i as f32 / 1440. * std::f32::consts::TAU - 2.2).sin();
+        let n = |k: f32| 0.5 + 0.5 * wobble(i, k);
+        let game = if (900..1120).contains(&i) { 1. } else { 0. };
+        h.add(
+            minute - 1440 + i as u32,
+            [
+                6. + 26. * day * n(0.09) + 30. * game,
+                48. + 14. * day + 6. * n(0.02),
+                2. + 4. * n(0.05) + 86. * game,
+                if i > 1200 { 60. + 20. * n(0.03) } else { 1. },
+                4e4 + 3e6 * day * n(0.11).powi(3),
+                2e5 + 6e7 * n(0.07).powi(6),
+                2e4 + 2e5 * n(0.13),
+                44. + 16. * day + 12. * game,
+                34. + 36. * game,
+                32. + if i > 1200 { 30. } else { 0. },
+            ],
+        );
+    }
+    let gpu = |util, temp, watts, used| Gpu { name: "RTX 0000".into(), util, temp, watts, used, total: 12., ..Default::default() };
+    let mut s = Stats::default();
+    s.cpu = 23.;
+    s.cpu_temp = 56.;
+    s.mem_total = 31.8;
+    s.mem_free = 12.4;
+    s.gpus = vec![gpu(4, 41, 28, 1.6), gpu(74, 63, 170, 9.2)];
+    s.rx = 1.9e6;
+    s.tx = 2.1e5;
+    s.disk_read = 2.2e7;
+    s.disk_write = 6.1e6;
+    s.disks = vec![Disk { name: "C:".into(), free: 410., pct: 0.56 }];
+    s.time = "21:47".into();
+    s.date = "Fri 13 Nov".into();
+    s.uptime = "up 2d 4h".into();
+    s.running = ["Discord", "T3 Code (Beta)", "tailscale-ipn"].map(String::from).into();
+    debug_assert_eq!(h.series(hist::CPU).len(), 96);
+    (c, p, h, s)
+}

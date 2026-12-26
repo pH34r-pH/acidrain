@@ -1,0 +1,49 @@
+<#
+.SYNOPSIS
+Installs acidrain for the current user in ~\.acidrain and starts it. No admin rights needed.
+.PARAMETER Autostart
+Start acidrain when you sign in.
+.PARAMETER Style
+Also theme Windows, Windows Terminal, VS Code and OBS. `acidrain.exe --undo` restores what was there.
+.PARAMETER Uninstall
+Restore theming, remove the startup entry and the program. Your config.json and history stay.
+#>
+param([switch]$Autostart, [switch]$Style, [switch]$Uninstall)
+$ErrorActionPreference = 'Stop'
+$to = Join-Path $env:USERPROFILE '.acidrain'
+$exe = Join-Path $to 'acidrain.exe'
+
+function Stop-Acidrain {
+    if (Test-Path $exe) { Start-Process $exe '--quit' -Wait }
+    # A background refresh can hold the file for a few seconds.
+    for ($i = 0; $i -lt 60 -and (Get-Process acidrain -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+}
+
+if ($Uninstall) {
+    if (Test-Path $exe) {
+        Start-Process $exe '--undo' -Wait
+        Start-Process $exe '--no-autostart' -Wait
+        Stop-Acidrain
+        Remove-Item $exe
+        Remove-Item (Join-Path $to 'art'), (Join-Path $to 'fonts') -Recurse
+    }
+    Write-Output "Removed. Your settings and history are still in $to."
+    return
+}
+
+# From a release, acidrain.exe is beside this script. From source, it is built first.
+$new = Join-Path $PSScriptRoot 'acidrain.exe'
+if (-not (Test-Path $new)) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'acidrain.exe is not here and Rust is not installed. Download a release, or install Rust from https://rustup.rs.' }
+    Push-Location $PSScriptRoot
+    try { cargo build --release; if ($LASTEXITCODE) { throw 'The build failed.' } } finally { Pop-Location }
+    $new = Join-Path $PSScriptRoot 'target\release\acidrain.exe'
+}
+New-Item -ItemType Directory -Force $to | Out-Null
+Stop-Acidrain
+Copy-Item $new $exe -Force
+Copy-Item (Join-Path $PSScriptRoot 'art'), (Join-Path $PSScriptRoot 'fonts') $to -Recurse -Force
+if ($Autostart) { Start-Process $exe '--autostart' -Wait }
+if ($Style) { Start-Process $exe '--style' -Wait }
+Start-Process $exe
+Write-Output "acidrain is running from $to. Settings: $to\config.json"
