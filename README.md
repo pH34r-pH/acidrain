@@ -1,5 +1,9 @@
 # acidrain
 
+[![CI](https://github.com/pH34r-pH/acidrain/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pH34r-pH/acidrain/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pH34r-pH/acidrain?color=18d4ff)](https://github.com/pH34r-pH/acidrain/releases/latest)
+[![License](https://img.shields.io/github/license/pH34r-pH/acidrain?color=18d4ff)](LICENSE)
+
 A live Windows 11 desktop that sits between your wallpaper and your icons: cyberspace as a dark waterfront, with the AI powers as monuments on the far shore and your machine as a small rig in front of them.
 
 ![Monitor 1: monuments across the water](docs/monitor-0.png)
