@@ -13,16 +13,21 @@ $ErrorActionPreference = 'Stop'
 $to = Join-Path $env:USERPROFILE '.acidrain'
 $exe = Join-Path $to 'acidrain.exe'
 
+function Invoke-AcidrainOption([string]$Option) {
+    $p = Start-Process -FilePath $exe -ArgumentList $Option -WindowStyle Hidden -Wait -PassThru
+    if ($p.ExitCode) { throw "acidrain $Option failed. Check $to\acidrain.log and retry." }
+}
+
 function Stop-Acidrain {
-    if (Test-Path $exe) { Start-Process $exe '--quit' -Wait }
+    if (Test-Path $exe) { Invoke-AcidrainOption '--quit' }
     # A background refresh can hold the file for a few seconds.
     for ($i = 0; $i -lt 60 -and (Get-Process acidrain -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
 }
 
 if ($Uninstall) {
     if (Test-Path $exe) {
-        Start-Process $exe '--undo' -Wait
-        Start-Process $exe '--no-autostart' -Wait
+        Invoke-AcidrainOption '--undo'
+        Invoke-AcidrainOption '--no-autostart'
         Stop-Acidrain
         Remove-Item $exe
         Remove-Item (Join-Path $to 'fonts') -Recurse
@@ -36,7 +41,7 @@ $new = Join-Path $PSScriptRoot 'acidrain.exe'
 if (-not (Test-Path $new)) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'acidrain.exe is not here and Rust is not installed. Download a release, or install Rust from https://rustup.rs.' }
     Push-Location $PSScriptRoot
-    try { cargo build --release; if ($LASTEXITCODE) { throw 'The build failed.' } } finally { Pop-Location }
+    try { cargo build --release --locked; if ($LASTEXITCODE) { throw 'The build failed.' } } finally { Pop-Location }
     $new = Join-Path $PSScriptRoot 'target\release\acidrain.exe'
 }
 New-Item -ItemType Directory -Force $to | Out-Null
@@ -45,7 +50,7 @@ Copy-Item $new $exe -Force
 Copy-Item (Join-Path $PSScriptRoot 'fonts') $to -Recurse -Force
 # Plates you have already, painted by you or not, stay as they are.
 if (-not (Test-Path (Join-Path $to 'plates'))) { Copy-Item (Join-Path $PSScriptRoot 'plates') $to -Recurse }
-if ($Autostart) { Start-Process $exe '--autostart' -Wait }
-if ($Style) { Start-Process $exe '--style' -Wait }
-Start-Process $exe
+if ($Autostart) { Invoke-AcidrainOption '--autostart' }
+if ($Style) { Invoke-AcidrainOption '--style' }
+Start-Process $exe -WindowStyle Hidden
 Write-Output "acidrain is running from $to. Settings: $to\config.json"

@@ -27,6 +27,7 @@ fn push(h: &mut Hist, v: f32) {
 pub struct Gpu {
     pub name: String,
     pub util: u32,
+    pub unavailable: bool,
     pub temp: u32,
     pub watts: u32,
     pub used: f32,
@@ -279,7 +280,7 @@ impl Stats {
         let mut got = 0;
         unsafe { NtQuerySystemInformation(2, perf.as_mut_ptr() as _, 1024, &mut got) };
         let faults = perf[15];
-        let old = std::mem::replace(&mut self.sensors.last, Some((io, faults)));
+        let old = self.sensors.last.replace((io, faults));
         if let Some((o, f)) = old {
             self.disk_read = (io[0] - o[0]).max(0) as f32 / secs;
             self.disk_write = (io[1] - o[1]).max(0) as f32 / secs;
@@ -312,19 +313,24 @@ fn friend(name: &str) -> Option<&'static str> {
     Some(match name.to_ascii_lowercase().as_str() {
         "codex" | "chatgpt" => "OpenAI",
         "claude" => "Anthropic",
-        "git" | "git-remote-https" | "gh" | "onedrive" | "code" | "ms-teams" | "outlook" | "olk" => "Microsoft",
-        "agy" | "antigravity" | "chrome" | "googledrivefs" => "Alphabet",
+        "gh" | "onedrive" | "ms-teams" | "outlook" | "olk" => "Microsoft",
+        "agy" | "antigravity" | "googledrivefs" => "Alphabet",
         _ => return None,
     })
 }
 
 type Dev = *mut c_void;
+type ProcAddress = unsafe extern "system" fn() -> isize;
+type Utilization = unsafe extern "C" fn(Dev, *mut [u32; 2]) -> i32;
+type Memory = unsafe extern "C" fn(Dev, *mut [u64; 3]) -> i32;
+type Temperature = unsafe extern "C" fn(Dev, i32, *mut u32) -> i32;
+type Power = unsafe extern "C" fn(Dev, *mut u32) -> i32;
 struct Nvml {
     devs: Vec<(Dev, String)>,
-    util: unsafe extern "C" fn(Dev, *mut [u32; 2]) -> i32,
-    mem: unsafe extern "C" fn(Dev, *mut [u64; 3]) -> i32,
-    temp: unsafe extern "C" fn(Dev, i32, *mut u32) -> i32,
-    power: unsafe extern "C" fn(Dev, *mut u32) -> i32,
+    util: Utilization,
+    mem: Memory,
+    temp: Temperature,
+    power: Power,
 }
 
 impl Nvml {
@@ -351,10 +357,10 @@ impl Nvml {
             }
             Some(Nvml {
                 devs,
-                util: std::mem::transmute(get(s!("nvmlDeviceGetUtilizationRates"))?),
-                mem: std::mem::transmute(get(s!("nvmlDeviceGetMemoryInfo"))?),
-                temp: std::mem::transmute(get(s!("nvmlDeviceGetTemperature"))?),
-                power: std::mem::transmute(get(s!("nvmlDeviceGetPowerUsage"))?),
+                util: std::mem::transmute::<ProcAddress, Utilization>(get(s!("nvmlDeviceGetUtilizationRates"))?),
+                mem: std::mem::transmute::<ProcAddress, Memory>(get(s!("nvmlDeviceGetMemoryInfo"))?),
+                temp: std::mem::transmute::<ProcAddress, Temperature>(get(s!("nvmlDeviceGetTemperature"))?),
+                power: std::mem::transmute::<ProcAddress, Power>(get(s!("nvmlDeviceGetPowerUsage"))?),
             })
         }
     }
@@ -363,7 +369,7 @@ impl Nvml {
         for ((d, name), g) in self.devs.iter().zip(out) {
             let (mut u, mut m, mut t, mut p) = ([0; 2], [0; 3], 0, 0);
             unsafe {
-                (self.util)(*d, &mut u);
+                g.unavailable = (self.util)(*d, &mut u) != 0;
                 (self.mem)(*d, &mut m);
                 (self.temp)(*d, 0, &mut t);
                 (self.power)(*d, &mut p);
@@ -371,7 +377,9 @@ impl Nvml {
             g.name.clone_from(name);
             (g.util, g.temp, g.watts) = (u[0], t, p / 1000);
             (g.total, g.used) = (m[0] as f32 / GB, m[2] as f32 / GB);
-            push(&mut g.hist, u[0] as f32 / 100.);
+            if !g.unavailable {
+                push(&mut g.hist, u[0] as f32 / 100.);
+            }
         }
     }
 }

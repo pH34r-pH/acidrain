@@ -51,6 +51,7 @@ impl Dib {
         }
     }
     /// Copies a rectangle of this bitmap to `dst`.
+    #[expect(clippy::too_many_arguments, reason = "matches the GDI BitBlt parameter order")]
     pub fn blit(&self, dst: HDC, dx: i32, dy: i32, w: i32, h: i32, sx: i32, sy: i32) {
         if w > 0 && h > 0 {
             unsafe {

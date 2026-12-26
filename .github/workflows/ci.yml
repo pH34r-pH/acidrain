@@ -15,12 +15,13 @@ jobs:
       - uses: actions/checkout@v5
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - name: Render the demo scene
+      - name: Check painted and generated renders
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory "$HOME/.acidrain", shots | Out-Null
-          Copy-Item fonts, plates "$HOME/.acidrain" -Recurse
-          Start-Process target/release/acidrain.exe '--shot','shots','--demo' -Wait
-          if (-not (Get-ChildItem shots/*.bmp)) { throw 'nothing was rendered' }
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'acidrain-test'
+          New-Item -ItemType Directory "$env:USERPROFILE/.acidrain" -Force | Out-Null
+          Copy-Item fonts, plates "$env:USERPROFILE/.acidrain" -Recurse
+          ./tools/check-renders.ps1
       - name: Publish a release
         if: startsWith(github.ref, 'refs/tags/v')
         env:

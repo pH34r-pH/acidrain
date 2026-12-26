@@ -73,7 +73,7 @@ impl Hist {
         let mut h = Hist { persist: true, ..Default::default() };
         let oldest = (cfg::now() / 60.) as u32 - DAY as u32;
         let raw = std::fs::read(Self::path()).unwrap_or_default();
-        for r in raw.chunks_exact(4 + 4 * N) {
+        for r in raw.as_chunks::<{4 + 4 * N}>().0 {
             let f = |i: usize| [r[i], r[i + 1], r[i + 2], r[i + 3]];
             let m = u32::from_le_bytes(f(0));
             let v = std::array::from_fn(|i| f32::from_le_bytes(f(4 + i * 4)));
@@ -81,7 +81,7 @@ impl Hist {
                 h.rows.push_back((m, v));
             }
         }
-        let keep: Vec<u8> = h.rows.iter().flat_map(|r| bytes(r)).collect();
+        let keep: Vec<u8> = h.rows.iter().flat_map(bytes).collect();
         if keep.len() != raw.len() {
             let _ = std::fs::write(Self::path(), keep);
         }
@@ -138,7 +138,7 @@ impl Hist {
                 sum[95 - ago].1 += 1;
             }
         }
-        sum.map(|(s, n)| (n > 0).then(|| s / n as f32))
+        sum.map(|(s, n)| if n > 0 { Some(s / n as f32) } else { None })
     }
 }
 fn bytes(r: &(u32, [f32; N])) -> Vec<u8> {

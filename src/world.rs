@@ -180,7 +180,7 @@ pub struct Place {
 pub fn from_home(home: (f32, f32)) -> HashMap<&'static str, Place> {
     let at: HashMap<&str, (f32, f32)> = HUBS.iter().map(|h| (h.0, (h.1, h.2))).collect();
     let entry = HUBS.iter().min_by(|a, b| km(home, (a.1, a.2)).total_cmp(&km(home, (b.1, b.2)))).unwrap().0;
-    let mut out: HashMap<&'static str, (f32, Vec<(&'static str, bool)>)> = HashMap::new();
+    let mut out = HashMap::new();
     let mut open = vec![(km(home, at[entry]), vec![(entry, false)])];
     while let Some(i) = (0..open.len()).min_by(|a, b| open[*a].0.total_cmp(&open[*b].0)) {
         let (d, path) = open.swap_remove(i);

@@ -11,7 +11,7 @@ A live Windows 11 desktop that sits between your wallpaper and your icons: cyber
 
 *Every number in these pictures is invented.*
 
-It is one small Rust program. It creates no GPU context, uses no plugins, and measured 0.4% of a Ryzen 7900X with two 1440p monitors drawing and about 70 MB of memory. A monitor covered by a window is not drawn.
+It is one small Rust program. It creates no GPU context, uses no plugins, and pauses animation on a covered monitor. The painted scene loads directly from its plates. It skips the 3D skyline renderer and reuses drawing buffers for motion and audio.
 
 ## Install
 
@@ -38,24 +38,26 @@ Add `-Style` to theme Windows too. To build from source, clone the repo and run 
 | The waterline | Memory in use |
 | Platters | Disk. Light slides out for reads and in for writes |
 | Mast | Network. Light climbs for uploads and descends for downloads |
-| Traffic to the shore | Open connections to that company |
+| Traffic to the shore | Open TCP connections by app, grouped by the app’s publisher |
 | Rain | Memory paging |
 | Bars at the bottom | Sound, with bass meeting at the gap between monitors |
+
+Trails use the owning process as a hint. They show activity from dedicated apps such as Codex or Claude. The destination is unverified, and general browsers, editors and Git clients are excluded.
 
 A part takes the warning color when it runs hot or memory runs low. The faint sheets sliding in the sky are atmosphere, not data. `motion` turns them down, and they stop if Windows animations are off.
 
 **Painted or generated.** The scene comes as a painting, one set of plates per monitor in `~/.acidrain/plates`, with the live lights drawn on top. It is laid out for the northwest coast of the US. Rename that folder and restart to get the generated scene, which is laid out for your own `home`.
 
-To paint your own, render the generated scene with `acidrain --shot DIR --bare` and paint over it. Each monitor needs `left-dark.png`, `left-lit.png` and `left-mask.png` (or `right-`): the scene with offices dark, the same scene with offices lit, and white where something solid should hide traffic. Leave out `home.json`, or set it to the place you painted from.
+To paint your own, use `acidrain --shot DIR --bare --pair` to create two full-size generated templates. This ignores any existing artwork. Each monitor needs `left-dark.png`, `left-lit.png` and `left-mask.png` (or `right-`): the scene with offices dark, the same scene with offices lit, and white where something solid should hide traffic. Leave out `home.json`, or set it to the place you painted from.
 
 ## The panels
 
-- **Usage**, one row per meter: percent used, use since the reset and where this pace lands, and tokens per day for 28 days. A meter with no limit shows its tokens. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
+- **Usage**, one row per meter: percent used, use since the reset and where this pace lands, and tokens per day for 28 days. A solid line shows history, a tick marks now, and dashes show the forecast. Codex tracks both allowances when available. The window expected to run out first gets the large number. Otherwise the longest window leads. A meter with no limit shows its tokens. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
 - **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
-- **GitHub** contributions, private ones included, and issues opened against closed.
-- **Machine.** Each strip is today's range, with ghosts of the mean, median and mode, and a block for now.
+- **GitHub** contributions, private ones included, and issues opened against closed. This panel appears after the first successful sync. If GitHub is unavailable, the other meters continue updating.
+- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block shows the current reading. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
 - **Act on.** Only things that need you.
-- **Stream.** Start and stop OBS (two clicks, so you cannot go live by accident) and Twitch chat while you are live.
+- **Stream.** Click once to arm Start or End, then click again within four seconds to confirm. A change in OBS status cancels confirmation. Twitch chat follows the channel in your settings while live.
 
 ![Monitor 1 while streaming](docs/monitor-0-live.png)
 
@@ -84,7 +86,7 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 }
 ```
 
-`used` is a percentage and `hours` is the length of the window. `nation` picks the road its traffic takes. acidrain keeps the history and works out pace, warnings and burn rate. A meter with a built-in id (`codex`, `claude`, `antigravity`, `local`) adds to it. `names` renames any meter.
+`used` is a percentage and `hours` is the length of the window. `nation` labels the provider in the meter data. acidrain keeps the history and works out pace, warnings and burn rate. A meter with a built-in id (`codex`, `claude`, `antigravity`, `local`) adds to it. `names` renames any meter.
 
 ## Controls
 
@@ -93,13 +95,14 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 | Click a swatch, or Ctrl+Alt+Shift+C | Change colors |
 | Ctrl+Alt+Shift+A | Put your apps in their places. Again to put them back |
 | Click an app name | Open it |
+| Click a machine strip | Show or hide the mean and mode alongside the median |
 | `acidrain --style` / `--undo` | Theme Windows, Terminal, VS Code and OBS, or restore them |
 | `acidrain --autostart` / `--no-autostart` | Start at sign-in |
 | `acidrain --quit` | Stop |
 
 ## config.json
 
-`~/.acidrain/config.json` is created on first run, and edits apply within a second.
+`~/.acidrain/config.json` is created on first run. The desktop checks for edits every second. If the file is incomplete or invalid, it keeps the last valid settings and logs the problem in `~/.acidrain/acidrain.log`. Palette changes cannot overwrite an invalid file.
 
 | Key | |
 |---|---|
@@ -120,15 +123,15 @@ Readings stay on your PC. It connects to GitHub through your own `gh`, to Twitch
 
 ## Theming
 
-`--style` uses documented Windows settings and window attributes. Nothing is patched or injected. The first run saves your settings and `--undo` restores them.
+`--style` uses documented Windows settings and window attributes. Nothing is patched or injected. Before making persistent changes, acidrain saves a recovery record at `~/.acidrain/undo.json`. Undo restores only values still owned by the theme and keeps later customizations. Terminal and VS Code files must be valid JSON without comments. If recovery fails, check `acidrain.log`, fix the reported problem, then retry `--undo`. Keep the recovery file until this succeeds.
 
 ## Limits
 
-Built for two 2560x1440 monitors. Other 16:9 sizes scale. A third monitor repeats a scene, and a single monitor shows the second one.
+Built for two 2560x1440 monitors. Other 16:9 sizes scale. Panels use the monitor work area to clear a visible taskbar. A third monitor repeats a scene, and a single monitor shows the second one.
 
 ## Code
 
-`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `t3.rs` T3 Code's database. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` renders the scene without touching your desktop.
+`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `t3.rs` T3 Code's database. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` creates the directory and renders demo images without touching your desktop. Add `--pair` for two 2560 × 1440 views independent of monitor setup.
 
 ## Credits
 

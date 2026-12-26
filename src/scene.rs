@@ -19,7 +19,8 @@ pub enum Id {
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
-    Stream,
+    Stream(crate::live::Intent),
+    Statistics,
     Open(String),
     Preset(usize),
 }
@@ -42,6 +43,7 @@ pub struct World<'a> {
     pub now: f64,
     pub off: i64,
     pub armed: bool,
+    pub statistics: bool,
 }
 pub struct Rec<'a> {
     pub ink: &'a Ink,
@@ -79,6 +81,21 @@ impl Rec<'_> {
         let (from, to) = if left { (x, x + w) } else { (x + w, x) };
         let mid = y + h / 2.;
         self.ops.push(Op::Shade { at, from: (from, mid), to: (to, mid), a: 0.80 });
+    }
+    fn forecast(&mut self, pts: [(f32, f32); 3], col: u32) {
+        for pair in pts.windows(2) {
+            let ((x, y), (x1, y1)) = (pair[0], pair[1]);
+            let len = (x1 - x).hypot(y1 - y);
+            if !len.is_finite() || len <= 0. {
+                continue;
+            }
+            let point = |d: f32| (x + (x1 - x) * d / len, y + (y1 - y) * d / len);
+            for i in (0..len.ceil() as usize).step_by(10) {
+                let start = i as f32;
+                self.ops.push(Op::Line { pts: vec![point(start), point((start + 6.).min(len))], col, w: 2. });
+            }
+        }
+        self.b(pts[0].0 - 1., pts[0].1 - 5., 2., 10., INK);
     }
     /// Shortens to fit `w`.
     fn fit(&self, s: &str, w: f32, size: f32, font: Font) -> String {
@@ -123,8 +140,8 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
         Id::Clock => {
             let l = w.l;
             c.t(&*w.s.time, x - 6., y0 + 132., 138., INK, Big);
-            c.r(&*w.s.date, r, y0 + 84., 18., INK, Rail);
-            c.r(&*w.s.uptime, r, y0 + 114., 18., DIM, Rail);
+            c.r(&*w.s.date, r, y0 + 84., 20., INK, Rail);
+            c.r(&*w.s.uptime, r, y0 + 114., 20., DIM, Rail);
             let stuck = w.s.running.contains("obs64");
             let label = match (l.obs, l.streaming, w.armed) {
                 (false, _, _) => if stuck { "Show OBS" } else { "Open OBS" },
@@ -134,12 +151,21 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 (_, true, true) => "Click again to end",
             };
             let (by, bw) = (y0 + 170., c.ink.width(label, 28., Head) + 72.);
-            let fill = if w.armed || l.streaming { warn } else { s };
-            c.ops.push(Op::Area { pts: vec![(x, by), (x + bw, by), (x + bw, by + 38.), (x + bw - 20., by + 60.), (x, by + 60.)], col: fill });
-            c.t(label, x + 28., by + 40., 28., 0xFF050507, Head);
-            c.zones.push(([x, by, bw, 60.], if l.obs { Action::Stream } else { Action::Open(OBS_APP.into()) }));
+            let mut pts = vec![(x, by), (x + bw, by), (x + bw, by + 38.), (x + bw - 20., by + 60.), (x, by + 60.)];
+            let active = w.armed || l.streaming;
+            if active {
+                c.ops.push(Op::Area { pts, col: warn });
+            } else {
+                pts.push(pts[0]);
+                c.ops.push(Op::Line { pts, col: s, w: 2. });
+            }
+            c.t(label, x + 28., by + 40., 28., if active { 0xFF050507 } else { s }, Head);
+            let action = l.intent().map(Action::Stream).unwrap_or_else(|| Action::Open(OBS_APP.into()));
+            c.zones.push(([x, by, bw, 60.], action));
             let y = y0 + 268.;
-            if !l.obs {
+            if l.command_failed && l.obs {
+                c.t("OBS command failed", x, y, 24., warn, Text);
+            } else if !l.obs {
                 c.t(if stuck { "OBS not answering" } else { "OBS closed" }, x, y, 24., if stuck { warn } else { DIM }, Text);
             } else {
                 let mut e = x;
@@ -230,7 +256,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                     // No limit to run into: what it has done, and how long it has been quiet
                     let quiet = m.tokens.iter().rev().position(|v| *v > 0.);
                     c.r(plan::short(m.tokens.iter().sum()), x + 340., y + 62., 64., INK, Big);
-                    c.t("28d tokens", x, y + 54., 17., DIM, Rail);
+                    c.t("28d tokens", x, y + 54., 19., DIM, Rail);
                     let head = match quiet {
                         Some(0) => format!("{} today", plan::short(*m.tokens.last().unwrap_or(&0.))),
                         Some(n) => format!("idle {n}d"),
@@ -242,11 +268,18 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 let col = if a.warn { warn } else { s };
                 // A limit read long ago says so, right beside the number
                 let old = w.now - m.at;
-                let note = if old > 1800. { format!("{} old", plan::span(old / 3600.)) } else { a.reset_note.clone() };
-                c.t(note, x, y + 54., 17., if old > 1800. { warn } else { DIM }, Rail);
+                let period = |v: &plan::Window| if v.hours == 168. { "7d".to_string() } else if v.hours < 1. {
+                    format!("{:.0}m", v.hours * 60.)
+                } else {
+                    format!("{:.0}h", v.hours)
+                };
+                let reset = if old > 1800. { format!("{} old", plan::span(old / 3600.)) }
+                    else { a.reset_note.replace("extra reset ", "extra ").replace(" days", "d").replace(" min", "m") };
+                let note = c.fit(&format!("{} {reset}", period(win)), 202., 19., Rail);
+                c.t(note, x, y + 52., 19., if old > 1800. { warn } else { DIM }, Rail);
                 if let Some(v) = m.windows.iter().filter(|v| v.resets_at > w.now && v.name != win.name).max_by(|a, b| a.used.total_cmp(&b.used)) {
                     let bad = plan::advice(m, v, w.c, w.now, w.off).is_some_and(|a| a.warn);
-                    c.t(format!("{:.0}h {:.0}%", v.hours, v.used), x, y + 76., 17., if bad { warn } else { DIM }, Rail);
+                    c.t(format!("{} · {:.0}%", period(v), v.used), x, y + 73., 18., if bad { warn } else { DIM }, Rail);
                 }
                 c.r("%", x + 340., y + 62., 30., DIM, Big);
                 c.r(format!("{:.0}", win.used), x + 312., y + 62., 64., if a.warn { warn } else { INK }, Big);
@@ -263,9 +296,8 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 c.ops.push(Op::Area { pts: area, col: fade(col, 0x40) });
                 c.ops.push(Op::Line { pts: line, col, w: 2.5 });
                 // The projection bends flat where the allowance runs out.
-                let rate = if to > w.now { (a.mark - win.used) / (to - w.now) } else { 0. };
-                let dry = if a.mark >= 99.5 && a.pace > 0. { w.now + (100. - win.used) / a.pace * 3600. } else { w.now + (a.mark - win.used) / rate.max(1e-9) };
-                c.ops.push(Op::Line { pts: vec![(px(w.now), py(win.used)), (px(dry.min(to)), py(a.mark)), (px(to), py(a.mark))], col: fade(col, 0x90), w: 1.5 });
+                let dry = if a.mark >= 100. && a.pace > 0. { w.now + (100. - win.used) / a.pace * 3600. } else { to };
+                c.forecast([(px(w.now), py(win.used)), (px(dry.min(to)), py(a.mark)), (px(to), py(a.mark))], fade(col, 0xC0));
                 c.b(gx, py(100.), full, 1., OFF);
                 c.b(gx, py(0.), full, 1., OFF);
                 c.r(&*a.head, r, y + 32., 26., if a.warn { warn } else { INK }, Head);
@@ -279,17 +311,17 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 c.r("no usage yet", r, y0 + 46., 26., DIM, Text);
             } else if (0..28).any(|d| day(d) > 0.) {
                 c.b(x, y - 32., r - x, 1., OFF);
-                c.t("$/day", x, y, 17., DIM, Rail);
+                c.t("$/day", x, y, 19., DIM, Rail);
                 let mut at = x + 368.;
                 for n in SPANS {
                     let v = (28 - n..28).map(day).sum::<f64>() / n as f64;
-                    let e = c.t(format!("{n}d"), at, y, 17., DIM, Rail) + 6.;
+                    let e = c.t(format!("{n}d"), at, y, 19., DIM, Rail) + 6.;
                     c.t(format!("${}", thousands(v.round() as u32)), e, y, 22., INK, Text);
                     at += 138.;
                 }
             }
             if all.len() > shown {
-                c.t(format!("+{} more", all.len() - shown), x + 120., y, 17., warn, Rail);
+                c.t(format!("+{} more", all.len() - shown), x + 120., y, 19., warn, Rail);
             }
         }
         Id::Act => {
@@ -308,10 +340,10 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 v.push((&d.name, format!("{:.0} GB", d.free), true));
             }
             let g = &w.p.git;
-            if g.opened[1] > g.closed[1] {
+            if g.at > 0. && g.opened[1] > g.closed[1] {
                 v.push(("Issues", format!("+{} 7d", g.opened[1] - g.closed[1]), g.opened[1] > 2 * g.closed[1]));
             }
-            if w.s.gpus.len() > 1 && w.s.gpus[1].util == 0 && w.s.gpus[1].used < 0.5 {
+            if w.s.gpus.len() > 1 && !w.s.gpus[1].unavailable && w.s.gpus[1].util == 0 && w.s.gpus[1].used < 0.5 {
                 v.push(("GPU 1", "idle".into(), false));
             }
             v.sort_by_key(|x| !x.2);
@@ -331,6 +363,9 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
         }
         Id::Git => {
             let g = &w.p.git;
+            if g.at <= 0. {
+                return;
+            }
             // 28 days, newest on the right
             let top = g.days.iter().max().copied().unwrap_or(1).max(1) as f32;
             let step = (pw - 68.) / 28.;
@@ -341,12 +376,12 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             let e = c.t(thousands(g.contributions_year), x - 2., y0 + 132., 50., INK, Big);
             let old = w.now - g.at;
             let note = if old > 7200. { format!("{} old", plan::span(old / 3600.)) } else { format!("+{} today", g.days.last().unwrap_or(&0)) };
-            c.t(note, e + 14., y0 + 130., 18., if old > 7200. { warn } else { DIM }, Rail);
+            c.t(note, e + 14., y0 + 130., 19., if old > 7200. { warn } else { DIM }, Rail);
             let mut cx = c.t(format!("{} open", thousands(g.open)), x, y0 + 176., 24., INK, Text) + 22.;
             for (i, n) in SPANS.iter().enumerate() {
                 let net = g.opened[i] as i64 - g.closed[i] as i64;
                 let e = c.t(format!("{net:+}"), cx, y0 + 176., 24., if net > 0 { warn } else { s }, Text);
-                cx = c.t(format!("{n}d"), e + 6., y0 + 176., 17., DIM, Rail) + 16.;
+                cx = c.t(format!("{n}d"), e + 6., y0 + 176., 19., DIM, Rail) + 16.;
             }
             c.zones.push((at, Action::Open("https://github.com/issues".into())));
         }
@@ -366,14 +401,16 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 ("DISK", hist::DISK, w.s.disk_read + w.s.disk_write, rate(w.s.disk_read + w.s.disk_write), String::new(), false),
             ];
             let full = pw - 68.;
-            for (j, (name, i, v, text, note, bad)) in rows.into_iter().enumerate() {
+            let visible = |i: usize| !(hist::GPU..=hist::GPU+1).contains(&i) || w.s.gpus.get(i - hist::GPU).is_some_and(|gpu| !gpu.unavailable);
+            let mut bottom = y0;
+            for (j, (name, i, v, text, note, bad)) in rows.into_iter().filter(|row| visible(row.1)).enumerate() {
                 let y = y0 + 44. + j as f32 * 108.;
                 let st = w.h.st[i];
                 let io = i > hist::GPU + 1;
-                c.t(name, x, y, 18., DIM, Rail);
+                c.t(name, x, y, 20., DIM, Rail);
                 c.r(note, x + 206., y, 20., if bad { warn } else { DIM }, Text);
                 c.r(text, r, y + 4., 34., if bad { warn } else { INK }, Head);
-                // The last day, over today's range with ghosts of the usual values
+                // Every row shares the same toggle for the extra distribution marks.
                 let ry = y + 50.;
                 let hi = if io { hist::scale(i, st.max.max(v)).max(0.1) } else { 100. };
                 let py = |v: f32| ry - 28. * (hist::scale(i, v) / hi).clamp(0., 1.);
@@ -388,12 +425,16 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 let sx = |v: f32| x + (full - 8.) * if b - a > 1e-3 { ((hist::scale(i, v) - a) / (b - a)).clamp(0., 1.) } else { 0.5 };
                 c.b(x, ry, full, 1.5, 0x40FFFFFF);
                 if have > 0 {
-                    c.b(sx(st.mean) + 3., ry - 7., 2., 16., 0xB0FFFFFF);
-                    c.b(sx(st.median) + 3., ry - 4., 2., 10., 0xB0FFFFFF);
-                    c.b(sx(st.mode) + 2., ry - 1., 4., 4., 0xB0FFFFFF);
+                    c.b(sx(st.median) + 3., ry - 5., 2., 12., 0xD0FFFFFF);
+                    if w.statistics {
+                        c.b(sx(st.mean) + 3., ry - 7., 2., 16., 0xB0FFFFFF);
+                        c.b(sx(st.mode) + 2., ry - 1., 4., 4., 0xB0FFFFFF);
+                    }
                 }
                 c.b(sx(v) + 1., ry - 8., 6., 18., if bad { warn } else { s });
+                bottom = ry + 12.;
             }
+            c.zones.push(([x0, y0, pw, bottom - y0], Action::Statistics));
         }
     }
 }
@@ -403,4 +444,30 @@ fn app(c: &mut Rec, a: &App, w: &World, x: f32, y: f32, on: u32) {
     c.ops.push(Op::Area { pts: vec![(x - 14., y - 16.), (x - 7., y - 16.), (x - 11., y), (x - 18., y)], col: if up { on } else { 0xFF565B68 } });
     let e = c.t(&*a.name, x, y, 24., if up { INK } else { DIM }, Text);
     c.zones.push(([x - 24., y - 32., e - x + 36., 44.], Action::Open(a.open.clone())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_metrics_have_no_fake_zero_or_click_target() {
+        let (c, _, h, mut s) = crate::demo::world();
+        let p = Plan::default();
+        let l = State::default();
+        s.gpus.truncate(1);
+        s.gpus[0].util = 0;
+        let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
+        let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false };
+        let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
+        draw(Id::Git, [1860.,1230.,700.,210.], &w, &mut rec);
+        assert!(rec.ops.is_empty() && rec.zones.is_empty());
+        draw(Id::Machine, [0.,0.,440.,700.], &w, &mut rec);
+        let labels: Vec<_> = rec.ops.iter().filter_map(|op| match op {
+            Op::Text {s,..} => Some(s.as_str()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"GPU0") && labels.contains(&"0%") && !labels.contains(&"GPU1"));
+        assert_eq!(rec.zones[0].1, Action::Statistics);
+    }
 }
