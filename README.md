@@ -23,7 +23,7 @@ Add `-Style` to theme Windows too. To build from source, clone the repo and run 
 
 ![The scene in motion](docs/motion.gif)
 
-**The far shore.** Each company is a monument in its own style and colors, with no names. Left to right is the true compass bearing from your home. Depth is one-way light time along real backbone and submarine cable routes, simplified. Size follows market cap, from a snapshot taken on 26 December 2026. Office lights come on and go out over the working day in each company's own time zone. Beyond that they barely move.
+**The far shore.** Each company is a monument in its own style and colors, with no names. Left to right is the true compass bearing from where you are looking. Depth is one-way light time along real backbone and submarine cable routes, simplified. Size follows market cap, from a snapshot taken on 26 December 2026. Office lights come on and go out over the working day in each company's own time zone. Beyond that they barely move.
 
 **The rig**, in the second color, is your machine, and most of the motion is here:
 
@@ -40,7 +40,9 @@ Add `-Style` to theme Windows too. To build from source, clone the repo and run 
 
 A part takes the warning color when it runs hot or memory runs low. The faint sheets sliding in the sky are atmosphere, not data. `motion` turns them down, and they stop if Windows animations are off.
 
-**Paint your own.** The scene is generated, but painted plates can replace it one monitor at a time. Put `left-dark.png`, `left-lit.png` and `left-mask.png` (or `right-`) in `~/.acidrain/plates`: the scene with offices dark, the same scene with offices lit, and white where something solid should hide traffic. The live lights are drawn on top. `acidrain --shot DIR --bare` renders the generated scene to paint over.
+**Painted or generated.** The scene comes as a painting, one set of plates per monitor in `~/.acidrain/plates`, with the live lights drawn on top. It is laid out for the northwest coast of the US. Rename that folder and restart to get the generated scene, which is laid out for your own `home`.
+
+To paint your own, render the generated scene with `acidrain --shot DIR --bare` and paint over it. Each monitor needs `left-dark.png`, `left-lit.png` and `left-mask.png` (or `right-`): the scene with offices dark, the same scene with offices lit, and white where something solid should hide traffic. Leave out `home.json`, or set it to the place you painted from.
 
 ## The panels
 
@@ -100,7 +102,7 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 | `primary`, `secondary`, `warning` | Current colors. `presets` lists sets of three |
 | `text_font`, `display_font` | Any family in `~/.acidrain/fonts` or installed in Windows. Try `Lexend` for text |
 | `house_colors` | 1 gives companies their own colors, 0 paints them all in `primary` |
-| `home` | Latitude and longitude the world is seen from. Los Angeles by default; a city is close enough |
+| `home` | Latitude and longitude the generated scene is seen from. Los Angeles by default; a city is close enough |
 | `motion` | 0 is still, 1 is full |
 | `meters`, `names` | See above |
 | `resets` | Extra usage resets: `{"provider": "codex", "at": "2026-12-26T16:00:00-08:00", "note": ""}`. The offset is required |
@@ -128,4 +130,4 @@ Built for two 2560x1440 monitors. Other 16:9 sizes scale. A third monitor repeat
 
 Code: [Apache-2.0](LICENSE). Market caps are from companiesmarketcap.com. Fonts are under the SIL Open Font License: [Atkinson Hyperlegible Next](fonts/atkinsonhyperlegiblenext-OFL.txt), drawn by the Braille Institute to keep similar characters distinct; [Lexend](fonts/lexend-OFL.txt), drawn for reading fluency; [Space Grotesk](fonts/spacegrotesk-OFL.txt), [IBM Plex Mono](fonts/ibmplexmono-OFL.txt) and [Chakra Petch](fonts/chakrapetch-OFL.txt).
 
-Company monuments are original designs. acidrain is not affiliated with or endorsed by any of them.
+The plates were made with an AI image generator. Company monuments are original designs. acidrain is not affiliated with or endorsed by any of them.

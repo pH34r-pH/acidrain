@@ -6,7 +6,7 @@ Start acidrain when you sign in.
 .PARAMETER Style
 Also theme Windows, Windows Terminal, VS Code and OBS. `acidrain.exe --undo` restores what was there.
 .PARAMETER Uninstall
-Restore theming, remove the startup entry and the program. Your config.json and history stay.
+Restore theming, remove the startup entry and the program. Your config.json, history and plates stay.
 #>
 param([switch]$Autostart, [switch]$Style, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
@@ -27,7 +27,7 @@ if ($Uninstall) {
         Remove-Item $exe
         Remove-Item (Join-Path $to 'fonts') -Recurse
     }
-    Write-Output "Removed. Your settings and history are still in $to."
+    Write-Output "Removed. Your settings, history and plates are still in $to."
     return
 }
 
@@ -43,6 +43,8 @@ New-Item -ItemType Directory -Force $to | Out-Null
 Stop-Acidrain
 Copy-Item $new $exe -Force
 Copy-Item (Join-Path $PSScriptRoot 'fonts') $to -Recurse -Force
+# Plates you have already, painted by you or not, stay as they are.
+if (-not (Test-Path (Join-Path $to 'plates'))) { Copy-Item (Join-Path $PSScriptRoot 'plates') $to -Recurse }
 if ($Autostart) { Start-Process $exe '--autostart' -Wait }
 if ($Style) { Start-Process $exe '--style' -Wait }
 Start-Process $exe

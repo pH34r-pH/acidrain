@@ -204,7 +204,9 @@ fn lay_out(home: (f32, f32)) -> Map {
 impl City {
     /// `quiet` lists where text will sit, in design units. The scene falls into shadow there.
     pub fn new(side: usize, w: i32, h: i32, c: Colors, home: (f32, f32), quiet: &[[f32; 4]]) -> windows::core::Result<City> {
-        let map = lay_out(home);
+        let plates = Plates::load(side, w, h);
+        // A painting is laid out for one place, so it brings its own.
+        let map = lay_out(plates.as_ref().and_then(|p| p.home).unwrap_or(home));
         let s = h as f32 / 1440.;
         let ox = side as f32 * 2560.;
         let theme = rgb(c.primary);
@@ -290,7 +292,7 @@ impl City {
 
         bloom(&mut lit, w as usize, h as usize, s);
         let mut base = Dib::new(w, h)?;
-        if let Some(p) = Plates::load(side, w, h) {
+        if let Some(p) = plates {
             return City::painted(p, (w, h, s, ox), c, &map, roads, base, quiet);
         }
         base.px().iter_mut().zip(&lit).enumerate().for_each(|(i, (q, v))| {
@@ -840,12 +842,15 @@ struct Plates {
     dark: Dib,
     lit: Dib,
     mask: Dib,
+    /// Where it was painted from, if `home.json` says so
+    home: Option<(f32, f32)>,
 }
 impl Plates {
     fn load(side: usize, w: i32, h: i32) -> Option<Plates> {
         let dir = crate::cfg::dir().join("plates");
         let get = |kind: &str| load_cover(&dir.join(format!("{}-{kind}.png", ["left", "right"][side.min(1)])), (w, h), Px { x: 0, y: 0, w, h }).ok();
-        Some(Plates { dark: get("dark")?, lit: get("lit")?, mask: get("mask")? })
+        let home = std::fs::read(dir.join("home.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Some(Plates { dark: get("dark")?, lit: get("lit")?, mask: get("mask")?, home })
     }
 }
 
