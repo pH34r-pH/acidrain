@@ -14,6 +14,8 @@ mod scene;
 mod skin;
 mod sys;
 mod t3;
+mod palette;
+mod usage;
 mod world;
 
 use cfg::Config;
@@ -132,25 +134,35 @@ impl Screen {
         self.bars = [-1; BARS];
     }
     fn paint_panels(&mut self, dc: HDC, ink: &Ink, w: &World) -> Result<()> {
+        let mut status = Ok(());
         for i in 0..self.views.len() {
             let v = &mut self.views[i];
             let mut rec = scene::Rec { ink, ops: vec![], zones: vec![] };
             scene::draw(v.id, v.at, w, &mut rec);
-            v.zones = rec.zones;
             if rec.ops == v.ops {
+                v.zones = rec.zones;
                 continue;
             }
             let r = self.px(self.views[i].at);
-            let mut d = Dib::new(r.w, r.h)?;
+            let mut d = match Dib::new(r.w, r.h) {
+                Ok(d) => d,
+                Err(e) => { status = Err(e); continue; }
+            };
             if let Some(w) = &self.wall {
                 w.tint(&mut d, r);
             }
             let v = &mut self.views[i];
-            ink.draw(&d, (v.at[0], v.at[1]), self.scale, &rec.ops)?;
-            d.blit(dc, r.x, r.y, r.w, r.h, 0, 0);
+            let result = ink.draw(&mut d, (v.at[0], v.at[1]), self.scale, &rec.ops)
+                .and_then(|()| unsafe { BitBlt(dc, r.x, r.y, r.w, r.h, Some(d.dc), 0, 0, SRCCOPY) });
+            if let Err(e) = result {
+                // Don't cache an unpresented frame or starve the other panels.
+                status = Err(e);
+                continue;
+            }
+            v.zones = rec.zones;
             v.ops = rec.ops;
         }
-        Ok(())
+        status
     }
     /// Bass meets at the gap between the monitors. Only bars that moved are redrawn.
     fn paint_bars(&mut self, dc: HDC, level: &[f32], c: &Skin) -> Result<()> {
@@ -263,6 +275,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             REPAINT.set(true);
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+            REPAINT.set(true);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => LRESULT(-1), // HTTRANSPARENT
         _ => DefWindowProcW(h, m, w, l),
@@ -291,6 +307,12 @@ fn find_covered(list: &mut [Screen]) {
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
             return true.into();
         }
+        // A desktop host can exactly cover a single display (also after undocking).
+        let mut class = [0u16; 32];
+        let len = GetClassNameW(h, &mut class) as usize;
+        if matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW") {
+            return true.into();
+        }
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
             return true.into(); // overlays you can see through
@@ -313,7 +335,9 @@ fn find_covered(list: &mut [Screen]) {
             // Explorer's own desktop windows span every monitor, so skip anything larger than one.
             let one = |r: &RECT| r.right - r.left <= (s.rect.right - s.rect.left) + 40;
             let over = |w: RECT| v.iter().any(|r| one(r) && r.left <= w.left && r.top <= w.top && r.right >= w.right && r.bottom >= w.bottom);
-            (s.covered, s.game) = (over(w), over(s.rect));
+            let covered = over(w);
+            if s.covered && !covered { REPAINT.set(true); }
+            (s.covered, s.game) = (covered, over(s.rect));
         }
     }
 }
@@ -383,11 +407,9 @@ fn ink_of(c: &Config) -> Result<Ink> {
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
-fn collect_later() {
-    if let Ok(exe) = std::env::current_exe() {
-        // Hidden, and at idle priority.
-        let _ = std::process::Command::new(exe).arg("--collect").creation_flags(0x08000000 | 0x40).spawn();
-    }
+fn collect_later() -> std::io::Result<std::process::Child> {
+    // Hidden, and at idle priority.
+    std::process::Command::new(std::env::current_exe()?).arg("--collect").creation_flags(0x08000000 | 0x40).spawn()
 }
 
 fn io_error(e: std::io::Error) -> Error {
@@ -435,7 +457,7 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool) -> Result
                 out.save_bmp(&dir.join(format!("block-{i}{name}.bmp"))).map_err(io_error)?;
                 continue;
             }
-            let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false };
+            let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false, usage_page: 0 };
             sc.paint_panels(out.dc, &ink, &world)?;
             let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..24).map(|i| 0.1 + 0.7 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![(0.18, 0.2), (0.74, 0.77)], memory: 0.61, low_memory: false, hot: [false; 3], links: [("OpenAI", 6), ("Anthropic", 4), ("Microsoft", 3)].into() };
             (0..90).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
@@ -474,18 +496,24 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         let (mut c_time, mut p_time) = (mtime(&Config::path()), mtime(&Plan::path()));
         let start = Instant::now();
         let (mut next, mut next_collect) = (start, start);
+        let t3 = usage::base().join("userdata");
+        let usage_config = || [mtime(&t3.join("settings.json")), mtime(&t3.join("client-settings.json"))];
+        let mut settings_time = usage_config();
+        let mut collector: Option<std::process::Child> = None;
         let (mut beat, mut confirm, mut f) = (0u64, live::Confirmation::default(), Flow::default());
         let mut statistics = false;
+        let mut usage_page = 0;
+        let mut picker = palette::Picker::default();
+        let mut retry_frame = false;
         let mut last_frame = Instant::now();
         loop {
-            let mut change = None;
+            let mut change = false;
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_HOTKEY && m.wParam.0 == 2 {
                     places = arrange::toggle(&c, &monitors(), std::mem::take(&mut places));
-                } else if m.message == WM_HOTKEY && !c.presets.is_empty() {
-                    let at = c.presets.iter().position(|x| x[0] == c.primary && x[1] == c.secondary);
-                    change = Some(at.map_or(0, |i| (i + 1) % c.presets.len()));
+                } else if m.message == WM_HOTKEY && m.wParam.0 == 1 {
+                    change = true;
                 }
                 DispatchMessageW(&m);
             }
@@ -499,7 +527,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
             if let (true, Some(a)) = (click, &over) {
                 redraw = true;
                 match a {
-                    Action::Preset(i) => change = Some(*i),
+                    Action::Settings => change = true,
+                    Action::Usage(page) => usage_page = *page,
                     Action::Open(w) => open(w),
                     Action::Statistics => statistics = !statistics,
                     Action::Stream(intent) => {
@@ -509,8 +538,10 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     }
                 }
             }
-            if let Some([primary, secondary, warning]) = change.and_then(|i| c.presets.get(i)) {
-                let patch = serde_json::json!({"primary":primary,"secondary":secondary,"warning":warning});
+            if change {
+                picker.open(Config::color(&c.primary));
+            }
+            if let Some(patch) = picker.selected() {
                 match c.update(patch) {
                     Ok(()) => { c_time = None; redraw = true; }
                     Err(e) => cfg::report(format!("Palette change skipped ({e})")),
@@ -522,7 +553,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
             if now >= next || gone || repaint || redraw {
                 let due = now >= next;
                 if due { next = now + Duration::from_millis(1000); }
-                let mut fresh = repaint;
+                let mut fresh = std::mem::take(&mut retry_frame) || repaint;
                 let mut rebuild = false;
                 let t = mtime(&Config::path());
                 if t != c_time {
@@ -557,9 +588,20 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     p_time = t;
                     p = Plan::load();
                 }
-                if now >= next_collect {
-                    next_collect = now + Duration::from_secs(300);
-                    collect_later();
+                if due {
+                    let updated = usage_config();
+                    if settings_time != updated {
+                        settings_time = updated;
+                        next_collect = next_collect.min(now + Duration::from_secs(3));
+                    }
+                }
+                // Keep a settings refresh pending while the previous snapshot is in flight.
+                if due && collector.as_mut().is_some_and(|p| !matches!(p.try_wait(), Ok(None))) {
+                    collector = None;
+                }
+                if now >= next_collect && collector.is_none() {
+                    collector = collect_later().ok();
+                    next_collect = now + Duration::from_secs(if collector.is_some() { 300 } else { 15 });
                 }
                 if gone || (beat % 4 == 0 && (monitors() != list.iter().map(|s| s.rect).collect::<Vec<_>>()
                     || list.iter().any(|s| work_area(s.rect) != s.work))) {
@@ -600,14 +642,19 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         continue;
                     }
                     let dc = GetDC(Some(s.win));
+                    if dc.is_invalid() {
+                        retry_frame = true;
+                        continue;
+                    }
                     if fresh {
                         s.paint_wall(dc);
                     }
-                    let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed, statistics };
+                    let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed, statistics, usage_page };
                     let r = s.paint_panels(dc, &ink, &w);
                     ReleaseDC(Some(s.win), dc);
                     if let Err(e) = r {
-                        log(&e); // one bad frame is not worth losing the desktop over
+                        retry_frame = true;
+                        log(&e);
                     }
                 }
                 if !awake {
@@ -631,10 +678,17 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 sound.poll();
                 for s in list.iter_mut().filter(|s| !s.covered) {
                     let dc = GetDC(Some(s.win));
+                    if dc.is_invalid() {
+                        retry_frame = true;
+                        continue;
+                    }
                     s.animate(dc, &f, dt, if calm { 0. } else { c.motion.clamp(0., 1.) });
                     let r = s.paint_bars(dc, &sound.bars, &k);
                     ReleaseDC(Some(s.win), dc);
-                    r?;
+                    if let Err(e) = r {
+                        if !retry_frame { log(&e); }
+                        retry_frame = true;
+                    }
                 }
                 let _ = GdiFlush();
             }

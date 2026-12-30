@@ -47,8 +47,6 @@ pub struct Config {
     pub primary: String,
     pub secondary: String,
     pub warning: String,
-    /// primary, secondary, warning
-    pub presets: Vec<[String; 3]>,
     /// Channel whose chat shows while OBS is streaming. Empty means none.
     pub twitch: String,
     /// Latitude and longitude the world is seen from. A city is close enough.
@@ -73,18 +71,10 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let p = |a: &str, b: &str, c: &str| [a.into(), b.into(), c.into()];
         Config {
             primary: "#ff2e4d".into(),
             secondary: "#19d3ff".into(),
             warning: "#ff2e4d".into(),
-            presets: vec![
-                p("#ff2e4d", "#19d3ff", "#ff2e4d"),
-                p("#fcee0a", "#00e5d0", "#ff3b30"),
-                p("#ff2bd6", "#22e0ff", "#ffc400"),
-                p("#19f0a8", "#7a5cff", "#ff5a36"),
-                p("#ff8a1f", "#2f8bff", "#ff2e4d"),
-            ],
             twitch: String::new(),
             home: (34.05, -118.24),
             text_font: "Atkinson Hyperlegible Next".into(),

@@ -1,5 +1,6 @@
 //! What each panel says. Coordinates are a 2560x1440 design space per monitor.
 //! Every mark is a reading: nothing here is decoration pretending to be data.
+mod usage_panel;
 use crate::cfg::{App, Config};
 use crate::gfx::*;
 use crate::hist::{self, Hist};
@@ -22,7 +23,8 @@ pub enum Action {
     Stream(crate::live::Intent),
     Statistics,
     Open(String),
-    Preset(usize),
+    Settings,
+    Usage(usize),
 }
 pub const EQ: [f32; 4] = [880., 1312., 800., 128.];
 /// The two monitors are deliberately different. Only the equalizer mirrors.
@@ -30,7 +32,7 @@ pub fn panels(side: usize) -> &'static [(Id, [f32; 4])] {
     if side == 0 {
         &[(Id::Clock, [0., 0., 700., 330.]), (Id::Apps, [0., 1300., 820., 140.]), (Id::Chat, [1860., 0., 700., 1440.])]
     } else {
-        &[(Id::Machine, [0., 0., 440., 700.]), (Id::Limits, [1580., 0., 980., 450.]), (Id::Act, [1840., 450., 720., 230.]), (Id::Git, [1860., 1230., 700., 210.])]
+        &[(Id::Machine, [0., 0., 440., 700.]), (Id::Limits, [1580., 0., 980., 520.]), (Id::Act, [1840., 520., 720., 230.]), (Id::Git, [1860., 1230., 700., 210.])]
     }
 }
 
@@ -44,6 +46,7 @@ pub struct World<'a> {
     pub off: i64,
     pub armed: bool,
     pub statistics: bool,
+    pub usage_page: usize,
 }
 pub struct Rec<'a> {
     pub ink: &'a Ink,
@@ -130,6 +133,18 @@ fn low_memory(s: &Stats) -> bool {
 
 pub const OBS_APP: &str = "{6D809377-6AF0-444B-8957-A3773F02200E}\\obs-studio\\bin\\64bit\\obs64.exe";
 
+// Outline the gear directly so it works with any configured font.
+fn gear(c: &mut Rec, x: f32, y: f32, col: u32) {
+    let point = |i: usize, r: f32| {
+        let angle = i as f32 * std::f32::consts::TAU / 48.;
+        (x + angle.cos() * r, y + angle.sin() * r)
+    };
+    let outer = (0..=48).map(|i| point(i, [17., 17., 13., 13., 13., 17.][i % 6])).collect();
+    c.ops.push(Op::Line { pts: outer, col, w: 2.5 });
+    c.ops.push(Op::Line { pts: (0..=48).map(|i| point(i, 5.)).collect(), col: INK, w: 2.5 });
+    c.zones.push(([x - 25., y - 25., 50., 50.], Action::Settings));
+}
+
 /// An empty result means the panel is not shown and the wall is visible there.
 pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
     // One accent, for what is ours, and one signal, for what needs a decision
@@ -184,17 +199,11 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             let y = y0 + ph - 34.;
             let mut ax = x + 18.;
             for a in w.c.apps.iter().filter(|a| a.monitor == 1).take(4) {
+                if ax + c.ink.width(&a.name, 24., Text) > r - 70. { break; }
                 app(c, a, w, ax, y, s);
                 ax += c.ink.width(&a.name, 24., Text) + 46.;
             }
-            for (i, k) in w.c.presets.iter().take(6).enumerate() {
-                let (sx, sy) = (ax + 10. + i as f32 * 44., y - 17.);
-                let on = k[0] == w.c.primary && k[1] == w.c.secondary;
-                let a = if on { 0xFF } else { 0x70 };
-                c.b(sx, sy, 12., 18., fade(Config::color(&k[0]), a));
-                c.b(sx + 14., sy, 12., 18., fade(Config::color(&k[1]), a));
-                c.zones.push(([sx - 6., sy - 12., 42., 44.], Action::Preset(i)));
-            }
+            gear(c, r - 20., y - 9., s);
         }
         Id::Chat => {
             if !w.l.streaming || w.c.twitch.is_empty() {
@@ -232,12 +241,12 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             }
         }
         Id::Limits => {
-            // One row each, always in the same order, so a glance knows where to land
             let all = &w.p.meters;
-            let shown = all.len().min(5);
+            let Some(start) = usage_panel::draw(c, w, at) else { return };
+            let shown = all.len().saturating_sub(start).min(5);
             let pitch = if shown > 4 { 78. } else { 96. };
-            for (i, m) in all.iter().take(shown).enumerate() {
-                let y = y0 + 12. + i as f32 * pitch;
+            for (i, m) in all.iter().skip(start).take(shown).enumerate() {
+                let y = y0 + 54. + i as f32 * pitch;
                 if i > 0 {
                     c.b(x, y - 4., r - x, 1., OFF);
                 }
@@ -268,11 +277,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 let col = if a.warn { warn } else { s };
                 // A limit read long ago says so, right beside the number
                 let old = w.now - m.at;
-                let period = |v: &plan::Window| if v.hours == 168. { "7d".to_string() } else if v.hours < 1. {
-                    format!("{:.0}m", v.hours * 60.)
-                } else {
-                    format!("{:.0}h", v.hours)
-                };
+                let period = usage_panel::period;
                 let reset = if old > 1800. { format!("{} old", plan::span(old / 3600.)) }
                     else { a.reset_note.replace("extra reset ", "extra ").replace(" days", "d").replace(" min", "m") };
                 let note = c.fit(&format!("{} {reset}", period(win)), 202., 19., Rail);
@@ -305,7 +310,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 c.r(detail, r, y + 60., 19., DIM, Text);
             }
             // What it all would cost at API prices, per day
-            let y = y0 + 12. + shown as f32 * pitch + 28.;
+            let y = y0 + 54. + shown as f32 * pitch + 28.;
             let day = |d: usize| all.iter().map(|m| m.usd.get(d).copied().unwrap_or(0.)).sum::<f64>();
             if shown == 0 {
                 c.r("no usage yet", r, y0 + 46., 26., DIM, Text);
@@ -319,9 +324,6 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                     c.t(format!("${}", thousands(v.round() as u32)), e, y, 22., INK, Text);
                     at += 138.;
                 }
-            }
-            if all.len() > shown {
-                c.t(format!("+{} more", all.len() - shown), x + 120., y, 19., warn, Rail);
             }
         }
         Id::Act => {
@@ -451,6 +453,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_usage_windows_and_extra_providers_are_reachable() {
+        let (c, mut p, h, s) = crate::demo::world();
+        p.meters.push(plan::Meter { name: "Sixth".into(), ..Default::default() });
+        let l = State::default();
+        let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
+        let mut w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0 };
+        for (page, expected) in [(0, &["OpenCode", "5h", "7d", "30d"][..]), (1, &["Sixth"][..]), (2, &["Usage forecast"][..])] {
+            w.usage_page = page;
+            let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
+            draw(Id::Limits, [1580.,0.,980.,520.], &w, &mut rec);
+            for label in expected {
+                assert!(rec.ops.iter().any(|op| matches!(op, Op::Text {s,..} if s == label)), "{label}");
+            }
+            assert!(rec.zones.iter().any(|(_, action)| *action == Action::Settings));
+            assert!(rec.zones.iter().any(|(_, action)| *action == Action::Usage(page + 1)));
+        }
+    }
+
+    #[test]
     fn absent_metrics_have_no_fake_zero_or_click_target() {
         let (c, _, h, mut s) = crate::demo::world();
         let p = Plan::default();
@@ -458,7 +479,7 @@ mod tests {
         s.gpus.truncate(1);
         s.gpus[0].util = 0;
         let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
-        let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false };
+        let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0 };
         let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
         draw(Id::Git, [1860.,1230.,700.,210.], &w, &mut rec);
         assert!(rec.ops.is_empty() && rec.zones.is_empty());

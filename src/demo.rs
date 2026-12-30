@@ -11,6 +11,17 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
     let c = Config { twitch: "your_channel".into(), ..Default::default() };
     let p = Plan {
         at: now,
+        report: Some(crate::usage::Report {
+            tokens_at: now, groups: [
+                ("Effective usage stretch / last 7d", ["Codex / 1.5x / ~4M saved", "Claude / 1.6x / ~2M saved", "Today / 2x / ~1M saved"]),
+                ("Where it saves / all time", ["Reads / 2.2x / ~5M saved", "Search + compose / 4x / ~1M saved", "Shell / 1.1x / ~1M saved"]),
+            ].into_iter().map(|(label, entries)| crate::usage::Group {
+                title: "LeanCTX / savings".into(), account: label.into(), at: now,
+                entries: entries.into_iter().zip([65., 61., 50.]).map(|(s,n)| (s.into(),n)).collect(),
+                ..Default::default()
+            }).collect(),
+            ..Default::default()
+        }),
         meters: vec![
             Meter {
                 id: "codex".into(),
@@ -41,6 +52,14 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
                 windows: vec![Window { name: "Gemini week".into(), used: 12., resets_at: now + 400000., hours: 168., seen: vec![(now - 150000., 6.), (now - 9000., 12.)] }],
                 usd: (0..28).map(|i| (3. + 4. * wobble(i, 1.7) as f64).max(0.)).collect(),
                 tokens: (0..28).map(|i| (2e7 + 3e7 * wobble(i, 1.7) as f64).max(0.)).collect(),
+            },
+            Meter {
+                id: "opencode".into(), name: "OpenCode".into(), at: now,
+                windows: [(5., 25.), (168., 43.), (720., 38.)].into_iter().map(|(hours,used)| Window {
+                    name: format!("{hours}h"), hours, used, resets_at: now + hours * 1800., seen: vec![],
+                }).collect(),
+                tokens: (0..28).map(|i| 1e7 + wobble(i, 3.) as f64 * 1e7).collect(),
+                ..Default::default()
             },
             Meter { id: "local".into(), name: "Local models".into(), tokens: (0..28).map(|i| (3e5 + 4e5 * wobble(i, 2.1) as f64).max(0.)).collect(), ..Default::default() },
         ],
