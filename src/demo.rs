@@ -92,13 +92,18 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
                 44. + 16. * day + 12. * game,
                 34. + 36. * game,
                 32. + if i > 1200 { 30. } else { 0. },
+                34. + day * 51. * n(0.06) + game * 47., 8.,
+                10. + 21. * n(0.05) + game * 132.,
+                if i > 1200 { 130. + 42. * n(0.05) } else { 9. },
             ],
         );
     }
-    let gpu = |util, temp, watts, used| Gpu { name: "RTX 0000".into(), util, unavailable: false, temp, watts, used, total: 12., ..Default::default() };
+    let gpu = |util, temp, watts, used| Gpu { name: "RTX 0000".into(), util, unavailable: false, temp, watts: Some(watts as f32), fan: Some(32), used, total: 12., ..Default::default() };
     let mut s = Stats::default();
     s.cpu = 23.;
     s.cpu_temp = 56.;
+    s.cooler = Some(crate::hardware::Cooler { liquid: 32.4, rpm: 1320 });
+    s.energy = crate::energy::demo();
     s.mem_total = 31.8;
     s.mem_free = 12.4;
     s.gpus = vec![gpu(4, 41, 28, 1.6), gpu(74, 63, 170, 9.2)];

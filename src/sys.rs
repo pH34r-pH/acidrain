@@ -1,4 +1,4 @@
-//! Metrics, read straight from the kernel and NVML. No WMI, no performance counters, no child processes.
+//! Desktop metrics. Optional vendor sensor bridges live in hardware.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use windows::core::*;
@@ -29,7 +29,8 @@ pub struct Gpu {
     pub util: u32,
     pub unavailable: bool,
     pub temp: u32,
-    pub watts: u32,
+    pub watts: Option<f32>,
+    pub fan: Option<u32>,
     pub used: f32,
     pub total: f32,
     pub hist: Hist,
@@ -58,7 +59,10 @@ pub struct Stats {
     pub time: String,
     pub date: String,
     pub uptime: String,
-    /// Radeon graphics share the Ryzen package, so its sensor stands in for the CPU's.
+    pub energy: crate::energy::Meter,
+    pub cooler: Option<crate::hardware::Cooler>,
+    pub cpu_watts: Option<f32>,
+    /// Zero means no fresh package sensor. Never substitute adapter telemetry.
     pub cpu_temp: f32,
     pub disk_read: f32,
     pub disk_write: f32,
@@ -286,9 +290,8 @@ impl Stats {
             self.disk_write = (io[1] - o[1]).max(0) as f32 / secs;
             self.faults = faults.wrapping_sub(f) as f32 / secs;
         }
-        if let Some(t) = self.sensors.package_temp() {
-            self.cpu_temp = t;
-        }
+        (self.cpu_temp, self.cpu_watts) = crate::hardware::ryzen().unwrap_or_default();
+        self.cooler = self.sensors.kraken.read();
     }
 
     fn disks(&mut self) {
@@ -331,6 +334,7 @@ struct Nvml {
     mem: Memory,
     temp: Temperature,
     power: Power,
+    fan: Option<Power>,
 }
 
 impl Nvml {
@@ -360,6 +364,7 @@ impl Nvml {
                 util: std::mem::transmute::<ProcAddress, Utilization>(get(s!("nvmlDeviceGetUtilizationRates"))?),
                 mem: std::mem::transmute::<ProcAddress, Memory>(get(s!("nvmlDeviceGetMemoryInfo"))?),
                 temp: std::mem::transmute::<ProcAddress, Temperature>(get(s!("nvmlDeviceGetTemperature"))?),
+                fan: get(s!("nvmlDeviceGetFanSpeed")).map(|f| std::mem::transmute::<ProcAddress, Power>(f)),
                 power: std::mem::transmute::<ProcAddress, Power>(get(s!("nvmlDeviceGetPowerUsage"))?),
             })
         }
@@ -371,11 +376,13 @@ impl Nvml {
             unsafe {
                 g.unavailable = (self.util)(*d, &mut u) != 0;
                 (self.mem)(*d, &mut m);
-                (self.temp)(*d, 0, &mut t);
-                (self.power)(*d, &mut p);
+                g.temp = if (self.temp)(*d, 0, &mut t) == 0 { t } else { 0 };
+                g.watts = ((self.power)(*d, &mut p) == 0 && p > 0).then_some(p as f32 / 1000.);
+                let mut speed = 0;
+                g.fan = self.fan.and_then(|read| (read(*d, &mut speed) == 0).then_some(speed));
             }
             g.name.clone_from(name);
-            (g.util, g.temp, g.watts) = (u[0], t, p / 1000);
+            g.util = u[0];
             (g.total, g.used) = (m[0] as f32 / GB, m[2] as f32 / GB);
             if !g.unavailable {
                 push(&mut g.hist, u[0] as f32 / 100.);
@@ -384,55 +391,29 @@ impl Nvml {
     }
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Adapter {
-    handle: u32,
-    luid: [u32; 2],
-    sources: u32,
-    precise: i32,
-}
-#[repr(C)]
-struct EnumAdapters {
-    n: u32,
-    list: *mut Adapter,
-}
-#[repr(C)]
-struct QueryAdapter {
-    handle: u32,
-    kind: u32,
-    data: *mut c_void,
-    size: u32,
-}
-#[link(name = "gdi32")]
-extern "system" {
-    fn D3DKMTEnumAdapters2(e: *mut EnumAdapters) -> i32;
-    fn D3DKMTQueryAdapterInfo(q: *mut QueryAdapter) -> i32;
+// SystemBootEnvironmentInformation supplies a per-boot GUID independent of wall-clock changes.
+pub fn boot_id() -> Option<[u8;16]> {
+    let mut b = [0u64;4];
+    let mut len = 0;
+    let status = unsafe { NtQuerySystemInformation(90, b.as_mut_ptr().cast(), 32, &mut len) };
+    (status == 0 && len >= 16).then(|| {
+        let mut id = [0;16];
+        id[..8].copy_from_slice(&b[0].to_le_bytes());
+        id[8..].copy_from_slice(&b[1].to_le_bytes());
+        id
+    })
 }
 
-/// The same adapter query Task Manager uses. Needs no driver and no admin rights.
 #[derive(Default)]
 struct Sensors {
-    radeon: Option<u32>,
+    kraken: crate::hardware::Kraken,
     disks: Vec<HANDLE>,
     last: Option<([i64; 2], u32)>,
 }
 impl Sensors {
     fn open() -> Sensors {
-        let mut s = Sensors::default();
-        let mut list = [Adapter::default(); 16];
+        let mut s = Sensors { kraken: crate::hardware::Kraken::start(), ..Default::default() };
         unsafe {
-            let mut e = EnumAdapters { n: 16, list: list.as_mut_ptr() };
-            if D3DKMTEnumAdapters2(&mut e) == 0 {
-                for a in &list[..(e.n as usize).min(16)] {
-                    let mut b = [0u16; 1040]; // registry info: the adapter name comes first
-                    let mut q = QueryAdapter { handle: a.handle, kind: 8, data: b.as_mut_ptr() as _, size: 2080 };
-                    let name = if D3DKMTQueryAdapterInfo(&mut q) == 0 { String::from_utf16_lossy(&b[..60]) } else { String::new() };
-                    if name.starts_with("AMD Radeon(TM) Graphics") {
-                        s.radeon = Some(a.handle);
-                    }
-                }
-            }
             for i in (0..26).filter(|i| GetLogicalDrives() >> i & 1 == 1) {
                 let c = (b'A' + i as u8) as char;
                 if GetDriveTypeW(&HSTRING::from(format!("{c}:\\"))) == 3 {
@@ -443,10 +424,5 @@ impl Sensors {
             }
         }
         s
-    }
-    fn package_temp(&self) -> Option<f32> {
-        let mut b = [0u32; 16]; // performance data: tenths of a degree at byte 56
-        let mut q = QueryAdapter { handle: self.radeon?, kind: 62, data: b.as_mut_ptr() as _, size: 64 };
-        (unsafe { D3DKMTQueryAdapterInfo(&mut q) } == 0 && b[14] > 0).then(|| b[14] as f32 / 10.)
     }
 }

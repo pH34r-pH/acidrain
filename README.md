@@ -103,9 +103,47 @@ Panels fill in from what you have. Nothing here needs an API key.
 | Usage windows and savings | [T3 Code](https://t3.codes) with `t3 usage limits` and your configured sources |
 | Tokens and $/day | `t3 usage tokens` for the last 28 UTC days |
 | GitHub | [`gh`](https://cli.github.com), signed in |
-| GPU | An NVIDIA card |
-| CPU temperature | An AMD CPU with Radeon graphics, whose sensor sits in the same package |
+| GPU temperature, fan speed and board power | NVIDIA NVML and a card supporting the corresponding query |
+| CPU package temperature and power | Optional AMD Ryzen Master SDK helper below |
+| Liquid temperature and pump speed | NZXT Kraken 2023 (USB 1e71:300e), queried directly |
 | Stream | OBS with its WebSocket server on, and `twitch` set |
+
+### Hardware and energy
+
+In either layout, the machine panel overlays power in amber on 24 hours of utilization. Each line uses the watt range in the legend, with the same 15-minute buckets as the filled utilization graph. A tilde marks estimated live watts. Missing temperatures show dashes and never trigger heat alerts. GPU fan speed is a percentage. The Kraken reader sends only a status request and leaves fan, pump and screen settings alone.
+
+**Optional Ryzen access**. With the AMD Ryzen Master SDK CLI and driver installed, run the normal installer with -Ryzen from a non-elevated shell. Accept the single Windows administrator prompt for the reader. The desktop stays at standard privileges. The reader is a separate windowless Rust program under Program Files. It starts with the signed-in user, polls AMD only while the desktop is running and publishes just a timestamp, package temperature and PPT to HKCU\Software\AcidRain. Old readings expire after 15 seconds. Without it CPU watts follow the utilization model and CPU temperature stays blank.
+
+For a desktop already configured to start at sign-in, use these commands from the release or built repository. Run the first once. Task Scheduler lists the reader as AcidRain Ryzen followed by the account name. Remove it before uninstalling the desktop, or run install.ps1 -Uninstall -Ryzen to remove both.
+
+~~~powershell
+.\tools\Manage-Ryzen.ps1 -Action Install
+.\tools\Manage-Ryzen.ps1 -Action Status
+.\tools\Manage-Ryzen.ps1 -Action Remove
+~~~
+
+**Since boot** estimates energy and cost for the PC tower. The daily figure projects the current draw over 24 hours. CPU, RAM and the first two GPUs are itemized. Other includes the motherboard, storage, cooling, additional GPUs, PSU losses and sleep. The PC estimate excludes displays and does not add separate taxes or household base charges. Click the panel to see how many hours were inferred and which sensors are present.
+
+The counter checkpoints kWh in ~/.acidrain/energy.json every minute and on clean exit. The Windows boot identifier resets it on reboot. Awake time and sleep are tracked separately. The first run and long gaps use mean watts from available history in that portion of the boot (up to 24 hours), or idle estimates if empty. Older utilization records are converted with the linear idle-to-full model. Old Radeon readings are discarded during the migration from history.bin to history-v2.bin. Historical overlays can include modeled values even when live watts are measured.
+
+**Local pricing**. On startup, acidrain asks Windows for an already-permitted location and matches it against bundled US ZIP areas and [2025 utility data](rates/NOTICE.md) locally. No coordinates go to an external geocoder or into the cache. Location and ZIP boundaries are approximate. The statistics view includes the ZIP. When OBS reports a live stream both the ZIP and utility name are hidden. Click the amber utility line to cycle between possible providers. The choice is saved in power.utility. When there is no match, kWh still accumulates and costs show dashes.
+
+Most rates are historical bundled residential utility averages, which may include fixed charges. For [Snohomish PUD](https://www.snopud.com/account/about-my-bill/rates/electric/), the April 2026 Schedule 7 estimate is $0.10613/kWh less the $0.000318 BPA credit. A numeric usd_per_kwh overrides all lookup. A five-digit zip string overrides Windows location. Either override skips the Windows location query at startup. Set a field to null to restore automatic selection. Changing the price reprices all kWh for this boot.
+
+**Power supply**. The default fixed efficiency is a tunable estimate. If you know the supply, set psu_watts to its rated output and psu_rating to standard, bronze, silver, gold, platinum or titanium. The model interpolates [80 PLUS desktop minimum efficiencies at 115 V](https://www.clearesult.com/80plus/80plus-psu-ratings-explained) and holds the nearest endpoint outside the tested load range. If you have lab results for your model, set `psu_curve` to an array of pairs such as `[[100, 0.88], [250, 0.91]]`. Each pair gives DC output in watts and efficiency as a fraction. Use at least two points in increasing watt order. A valid curve takes priority over the rating and uses the nearest endpoint outside its range. Changes apply to new samples and preserve energy already counted. A plug-in power meter can help calibrate the system. Example settings in ~/.acidrain/config.json follow.
+
+~~~json
+{
+  "power": {
+    "usd_per_kwh": null, "zip": null, "utility": null,
+    "psu_watts": null, "psu_rating": null,
+    "cpu_idle_w": 28, "cpu_full_w": 200,
+    "gpu_idle_w": 7, "gpu_full_w": 150,
+    "ram_w": 8, "platform_w": 35,
+    "psu_efficiency": 0.90, "sleep_w": 3
+  }
+}
+~~~
 
 ### T3 refresh and recovery
 

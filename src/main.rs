@@ -10,6 +10,9 @@ mod demo;
 mod forms;
 mod gfx;
 mod hist;
+mod energy;
+mod rates;
+mod hardware;
 mod live;
 mod plan;
 mod scene;
@@ -431,8 +434,11 @@ fn open(what: &str) {
 }
 
 fn readings(s: &Stats) -> [f32; hist::N] {
-    let g = |i: usize| s.gpus.get(i).map_or((0., 0.), |g| (g.util as f32, g.temp as f32));
-    [s.cpu, 100. * (1. - s.mem_free / s.mem_total.max(1.)), g(0).0, g(1).0, s.rx + s.tx, s.disk_read + s.disk_write, s.faults, s.cpu_temp, g(0).1, g(1).1]
+    let temp = |t: f32| if t > 0. { t } else { -1. };
+    let g = |i: usize| s.gpus.get(i).map_or((-1., -1.), |g| (if g.unavailable { -1. } else { g.util as f32 }, temp(g.temp as f32)));
+    let watts = |i: usize| if i < 2 + s.gpus.len() { s.energy.watts[i] as f32 } else { -1. };
+    [s.cpu, 100. * (1. - s.mem_free / s.mem_total.max(1.)), g(0).0, g(1).0, s.rx + s.tx, s.disk_read + s.disk_write, s.faults, temp(s.cpu_temp), g(0).1, g(1).1,
+        watts(0), watts(1), watts(2), watts(3)]
 }
 fn flow(h: &Hist, s: &Stats) -> Flow {
     let share = |a: f32, b: f32| if a + b > 0. { a / (a + b) } else { 0.5 };
@@ -474,12 +480,16 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool, profile: 
     } else if bare {
         (Config::load(), Plan::default(), Hist::default(), Stats::default())
     } else {
+        let c = Config::load();
+        rates::start(&c.power);
         let mut s = Stats::new();
         for _ in 0..8 {
             s.tick();
             std::thread::sleep(Duration::from_millis(400));
         }
-        (Config::load(), Plan::load(), Hist::load(), s)
+        let h = Hist::load();
+        energy::sample(&mut s, &h, &c.power, false);
+        (c, Plan::load(), h, s)
     };
     let ink = ink_of(&c)?;
     let mut l = live::State { obs: true, scene: "Demo scene".into(), mic_muted: Some(false), ..Default::default() };
@@ -608,6 +618,13 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     Action::Usage(page) => usage_page = *page,
                     Action::Open(w) => open(w),
                     Action::Statistics => statistics = !statistics,
+                    Action::Utility(id) => {
+                        let mut power=c.power.clone();
+                        power.utility=Some(id.clone());
+                        if let Err(e)=c.update(serde_json::json!({"power":power})){
+                            cfg::report(format!("Utility change skipped ({e})"));
+                        }
+                    }
                     Action::Stream(intent) => {
                         if let Some(cmd) = confirm.click(*intent, &shared.lock().unwrap(), now) {
                             let _ = tell.send(cmd);
@@ -731,6 +748,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 let awake = list.iter().any(|s| !s.covered);
                 if due && (awake || beat % 5 == 0) {
                     stats.tick();
+                    energy::sample(&mut stats, &h, &c.power, true);
                     h.add((cfg::now() / 60.) as u32, readings(&stats));
                     if list.iter().any(|s| s.background != Background::Cube && !s.covered) {
                         f = flow(&h, &stats);
@@ -828,6 +846,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 break;
             }
         }
+        stats.energy.save();
         style(None);
         let _ = UnhookWinEvent(hook);
         let _ = UnhookWinEvent(show_hook);

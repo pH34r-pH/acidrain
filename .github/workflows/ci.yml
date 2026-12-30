@@ -28,6 +28,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory pack | Out-Null
-          Copy-Item target/release/acidrain.exe, fonts, plates, install.ps1, README.md, LICENSE pack -Recurse
+          Copy-Item target/release/acidrain.exe, target/release/acidrain-ryzen.exe, rates, fonts, plates, install.ps1, README.md, LICENSE pack -Recurse
+          New-Item -ItemType Directory pack/tools | Out-Null
+          Copy-Item tools/Manage-Ryzen.ps1 pack/tools
           Compress-Archive pack/* acidrain-windows-x64.zip
           gh release create $env:GITHUB_REF_NAME acidrain-windows-x64.zip --generate-notes
