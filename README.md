@@ -52,7 +52,8 @@ To paint your own, use `acidrain --shot DIR --bare --pair` to create two full-si
 
 ## The panels
 
-- **Usage**, one row per meter: percent used, use since the reset and where this pace lands, and tokens per day for 28 days. A solid line shows history, a tick marks now, and dashes show the forecast. Codex tracks both allowances when available. The window expected to run out first gets the large number. Otherwise the longest window leads. A meter with no limit shows its tokens. The planner has two goals. Normally it warns when your pace will not last until the reset. When you list an extra reset, it aims to leave nothing unused, and tells you how much would be lost.
+- **Usage** follows T3's used or remaining preference. Each provider shows its windows together (for example, OpenCode 5h, 7d and 30d), plus 28 days of tokens. Custom sources such as LeanCTX show their savings and tool breakdown underneath. Click the heading to page through additional feeds and the forecast.
+- **Usage forecast** shows percent used, history and projected pace. The window expected to run out first gets the large number. Otherwise the longest window leads. The planner warns if your allowance may run out early. When you list an extra reset it estimates how much would go unused.
 - **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed. This panel appears after the first successful sync. If GitHub is unavailable, the other meters continue updating.
 - **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block shows the current reading. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
@@ -65,14 +66,20 @@ Panels fill in from what you have. Nothing here needs an API key.
 
 | Panel | Needs |
 |---|---|
-| Codex limit | Codex CLI or app, which logs limits locally |
-| Antigravity limits | The [`agy`](https://antigravity.google) command, signed in |
-| Claude limit | Claude Code, which keeps its last reading in `~/.claude.json` |
-| Tokens and $/day | [T3 Code](https://t3.codes), whose local database and usage scan it reads |
+| Usage windows and savings | [T3 Code](https://t3.codes) with `t3 usage limits` and your configured sources |
+| Tokens and $/day | `t3 usage tokens` for the last 28 UTC days |
 | GitHub | [`gh`](https://cli.github.com), signed in |
 | GPU | An NVIDIA card |
 | CPU temperature | An AMD CPU with Radeon graphics, whose sensor sits in the same package |
 | Stream | OBS with its WebSocket server on, and `twitch` set |
+
+### T3 refresh and recovery
+
+The background collector checks T3 at startup and every five minutes. Changes to T3's provider, source or display settings also trigger a refresh. Add or remove feeds in T3 without rebuilding acidrain. The collector uses the local T3 CLI, so credentials stay with T3. The desktop cache stores display labels, readings and history. When several accounts share one driver total, only one row gets those tokens.
+
+If T3 is unavailable after a successful sync, acidrain marks the last snapshot as cached. If one custom source fails, its last readings can remain marked as cached for up to a day while it stays enabled. A successful refresh drops removed sources. Without a T3 snapshot the original local Codex, Claude and Antigravity readers and usage cache are still available.
+
+Panels render into temporary software bitmaps. A lost Direct2D target gets one immediate retry. If drawing still fails, other panels continue updating and acidrain retries on the next refresh.
 
 ## Add a meter
 
@@ -92,7 +99,8 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 
 | | |
 |---|---|
-| Click a swatch, or Ctrl+Alt+Shift+C | Change colors |
+| Click the gear by the launchers or Usage, or press Ctrl+Alt+Shift+C | Choose a primary color in the Windows picker. OK saves it and generates its complement. Cancel keeps the current palette |
+| Click the Usage heading | Cycle through usage and forecast pages |
 | Ctrl+Alt+Shift+A | Put your apps in their places. Again to put them back |
 | Click an app name | Open it |
 | Click a machine strip | Show or hide the mean and mode alongside the median |
@@ -106,7 +114,7 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 
 | Key | |
 |---|---|
-| `primary`, `secondary`, `warning` | Current colors. `presets` lists sets of three |
+| `primary`, `secondary`, `warning` | The picker pairs opposite hues, or contrasting grays for neutral colors. It preserves the warning color |
 | `text_font`, `display_font` | Any family in `~/.acidrain/fonts` or installed in Windows. Try `Lexend` for text |
 | `house_colors` | 1 gives companies their own colors, 0 paints them all in `primary` |
 | `home` | Latitude and longitude the generated scene is seen from. Los Angeles by default; a city is close enough |
@@ -131,7 +139,7 @@ Built for two 2560x1440 monitors. Other 16:9 sizes scale. Panels use the monitor
 
 ## Code
 
-`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `t3.rs` T3 Code's database. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` creates the directory and renders demo images without touching your desktop. Add `--pair` for two 2560 × 1440 views independent of monitor setup.
+`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `usage.rs` T3 usage feeds. `t3.rs` legacy database fallback. `palette.rs` color picker. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` creates the directory and renders demo images without touching your desktop. Add `--pair` for two 2560 × 1440 views independent of monitor setup.
 
 ## Credits
 

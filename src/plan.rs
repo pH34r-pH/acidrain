@@ -19,6 +19,7 @@ pub struct Plan {
     pub at: f64,
     pub meters: Vec<Meter>,
     pub git: Git,
+    pub report: Option<crate::usage::Report>,
 }
 /// One subscription, API or local model. Built-in and drop-in meters are the same thing.
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -461,7 +462,7 @@ fn output(cmd: &[String]) -> Option<Vec<u8>> {
     timed_output(cmd, std::time::Duration::from_secs(30))
 }
 
-fn timed_output(cmd: &[String], timeout: std::time::Duration) -> Option<Vec<u8>> {
+pub(crate) fn timed_output(cmd: &[String], timeout: std::time::Duration) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let (exe, args) = cmd.split_first()?;
@@ -590,31 +591,40 @@ pub fn collect() {
     let (now, off) = (cfg::now(), utc_offset());
     let today = (now as i64 + off).div_euclid(86400);
     let mut p = Plan::load();
+    let sync = crate::usage::collect(&p, now);
     let (c, old) = (Config::load(), std::mem::take(&mut p.meters));
-    let mut days = spend(today, off);
     let mut all = vec![];
-    for (id, name, nation) in [("codex", "Codex", "OpenAI"), ("claude", "Claude", "Anthropic"), ("antigravity", "Antigravity", "Alphabet"), ("local", "Local models", "")] {
-        let was = old.iter().find(|m| m.id == id);
-        // If the usage cache cannot be read this time, yesterday's numbers are better than zeros.
-        let (usd, tokens) = match &mut days {
-            Some(d) => d.remove(id).unwrap_or_else(|| (vec![0.; 28], vec![0.; 28])),
-            None => was.map(|m| (m.usd.clone(), m.tokens.clone())).unwrap_or_else(|| (vec![0.; 28], vec![0.; 28])),
-        };
-        let mut m = Meter { id: id.into(), name: name.into(), nation: nation.into(), usd, tokens, ..Default::default() };
-        if id == "codex" {
-            (m.windows, m.at) = codex(was, now);
-        } else if let Some(x) = match id {
-            "claude" => claude(),
-            "antigravity" => antigravity(was, now),
-            _ => None,
-        } {
-            (m.windows, m.at) = (x.windows, x.at);
+    if let Some((report, meters)) = sync {
+        p.report = Some(report);
+        for m in meters { merge(&mut all, m, &old, now); }
+    } else if let Some(report) = &mut p.report {
+        report.offline = true;
+        all.clone_from(&old);
+    } else {
+        let mut days = spend(today, off);
+        for (id, name, nation) in [("codex", "Codex", "OpenAI"), ("claude", "Claude", "Anthropic"), ("antigravity", "Antigravity", "Alphabet"), ("local", "Local models", "")] {
+            let was = old.iter().find(|m| m.id == id);
+            // If the usage cache cannot be read this time, yesterday's numbers are better than zeros.
+            let (usd, tokens) = match &mut days {
+                Some(d) => d.remove(id).unwrap_or_else(|| (vec![0.; 28], vec![0.; 28])),
+                None => was.map(|m| (m.usd.clone(), m.tokens.clone())).unwrap_or_else(|| (vec![0.; 28], vec![0.; 28])),
+            };
+            let mut m = Meter { id: id.into(), name: name.into(), nation: nation.into(), usd, tokens, ..Default::default() };
+            if id == "codex" {
+                (m.windows, m.at) = codex(was, now);
+            } else if let Some(x) = match id {
+                "claude" => claude(),
+                "antigravity" => antigravity(was, now),
+                _ => None,
+            } {
+                (m.windows, m.at) = (x.windows, x.at);
+            }
+            merge(&mut all, m, &old, now);
         }
-        merge(&mut all, m, &old, now);
     }
     drop_ins(&c, today, now).into_iter().for_each(|m| merge(&mut all, m, &old, now));
     // Anything the user has named stays in view, even when idle.
-    all.retain(|m| c.names.contains_key(&m.id) || !m.windows.is_empty() || m.tokens.iter().chain(&m.usd).any(|v| *v > 0.));
+    all.retain(|m| p.report.is_some() || c.names.contains_key(&m.id) || !m.windows.is_empty() || m.tokens.iter().chain(&m.usd).any(|v| *v > 0.));
     for m in &mut all {
         if let Some(n) = c.names.get(&m.id) {
             m.name.clone_from(n);

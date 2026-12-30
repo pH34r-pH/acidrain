@@ -40,7 +40,16 @@ impl Dib {
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+                return Err(Error::from_hresult(E_OUTOFMEMORY));
+            }
             let old = SelectObject(dc, bmp.into());
+            if old.is_invalid() || bits.is_null() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bmp.into());
+                return Err(Error::from_hresult(E_OUTOFMEMORY));
+            }
             Ok(Dib { dc, bmp, old, bits: bits as *mut u32, w, h })
         }
     }
@@ -164,7 +173,7 @@ pub struct Ink {
     text: HSTRING,
     display: HSTRING,
     mono: HSTRING,
-    rt: ID2D1DCRenderTarget,
+
     d2d: ID2D1Factory,
 }
 
@@ -173,14 +182,6 @@ impl Ink {
     pub fn new(dir: &Path, text: &str, display: &str) -> Result<Ink> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let rt = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                dpiX: 96.,
-                dpiY: 96.,
-                ..Default::default()
-            })?;
-            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let load = || -> Result<IDWriteFontCollection1> {
                 let set = dw.CreateFontSetBuilder()?;
@@ -190,7 +191,7 @@ impl Ink {
                 dw.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)
             };
             let bundled = load().ok();
-            Ok(Ink { dw, bundled, text: text.into(), display: display.into(), mono: "IBM Plex Mono".into(), rt, d2d })
+            Ok(Ink { dw, bundled, text: text.into(), display: display.into(), mono: "IBM Plex Mono".into(), d2d })
         }
     }
 
@@ -238,11 +239,34 @@ impl Ink {
     }
 
     /// Rasterizes `ops` (design units) onto `d`, whose top-left is `origin` in design units.
-    pub fn draw(&self, d: &Dib, origin: (f32, f32), scale: f32, ops: &[Op]) -> Result<()> {
+    pub fn draw(&self, d: &mut Dib, origin: (f32, f32), scale: f32, ops: &[Op]) -> Result<()> {
+        // A DC target can lose its presentation surface during a display transition.
+        // Work offscreen. Each attempt starts with the original tinted pixels.
+        let (width, height) = (d.w as u32, d.h as u32);
+        let px = d.px();
         unsafe {
-            let rt = &self.rt;
-            rt.BindDC(d.dc, &RECT { left: 0, top: 0, right: d.w, bottom: d.h })?;
-            rt.BeginDraw();
+            let bytes = std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(px));
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let image = retry_target(|| {
+                let image = wic.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGR, width * 4, bytes)?;
+                let rt = self.d2d.CreateWicBitmapRenderTarget(&image, &D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    dpiX: 96., dpiY: 96., ..Default::default()
+                })?;
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                rt.BeginDraw();
+                let result = self.draw_ops(&rt, origin, scale, ops);
+                let end = rt.EndDraw(None, None);
+                result.and(end)?;
+                Ok(image)
+            })?;
+            image.CopyPixels(std::ptr::null(), width * 4, bytes)
+        }
+    }
+
+    fn draw_ops(&self, rt: &ID2D1RenderTarget, origin: (f32, f32), scale: f32, ops: &[Op]) -> Result<()> {
+        unsafe {
             rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0., M21: 0., M22: scale, M31: -origin.0 * scale, M32: -origin.1 * scale });
             for op in ops {
                 if let Op::Shade { at: [x, y, w, h], from, to, a } = op {
@@ -290,7 +314,33 @@ impl Ink {
                     _ => {}
                 }
             }
-            rt.EndDraw(None, None)
+            Ok(())
+        }
+    }
+}
+
+fn retry_target<T>(mut rasterize: impl FnMut() -> Result<T>) -> Result<T> {
+    match rasterize() {
+        Err(e) if e.code() == D2DERR_RECREATE_TARGET => rasterize(),
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_loss_retries_once_and_other_errors_propagate() {
+        for (code, succeeds, expected) in [(D2DERR_RECREATE_TARGET, true, 2),
+                (D2DERR_RECREATE_TARGET, false, 2), (E_FAIL, false, 1)] {
+            let mut attempts = 0;
+            let result = retry_target(|| {
+                attempts += 1;
+                if succeeds && attempts == 2 { Ok(()) } else { Err(Error::from_hresult(code)) }
+            });
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(attempts, expected);
         }
     }
 }
