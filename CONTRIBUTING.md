@@ -17,3 +17,5 @@ target\release\acidrain.exe --shot shots --demo --pair   # renders to files, wit
 With the bundled fonts and plates installed, `./tools/check-renders.ps1` checks both painted views, the streaming panels and both generated templates. CI uses a disposable profile.
 
 To add a usage meter you may not need code at all: see "Add a meter" in the README.
+
+See the [desktop architecture review](docs/layout-review.md) for profile, widget and background extension points and local measurements.

@@ -1,0 +1,25 @@
+{
+  "single": 2,
+  "screens": [
+    {
+      "background": "cube",
+      "panels": [
+        { "panel": "clock", "offset": [56, 110], "title": "01  /  SESSION" },
+        { "panel": "machine", "offset": [56, 544], "scale": 0.92, "title": "02  /  HARDWARE" },
+        { "panel": "apps", "anchor": "bottom_right", "offset": [-56, -110], "title": "03  /  LAUNCH", "group": 1 },
+        { "panel": "chat", "anchor": "top_right", "offset": [-56, 110], "scale": 0.66, "title": "04  /  UPLINK" },
+        { "panel": "spectrum", "anchor": "bottom", "offset": [0, -56], "reverse": true, "scale": 0.8 }
+      ]
+    },
+    {
+      "background": "cube",
+      "panels": [
+        { "panel": "machine", "offset": [56, 110], "scale": 1.12, "title": "01  /  TELEMETRY" },
+        { "panel": "github", "anchor": "bottom_left", "offset": [56, -110], "title": "02  /  REPOSITORIES" },
+        { "panel": "usage", "anchor": "top_right", "offset": [-56, 110], "scale": 0.94, "title": "03  /  PROVIDER LIMITS" },
+        { "panel": "alerts", "anchor": "bottom_right", "offset": [-56, -110], "title": "04  /  OPERATIONS", "group": 2 },
+        { "panel": "spectrum", "anchor": "bottom", "offset": [0, -56], "scale": 0.8 }
+      ]
+    }
+  ]
+}

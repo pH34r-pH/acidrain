@@ -4,8 +4,9 @@
 [![Release](https://img.shields.io/github/v/release/pH34r-pH/acidrain?color=18d4ff)](https://github.com/pH34r-pH/acidrain/releases/latest)
 [![License](https://img.shields.io/github/license/pH34r-pH/acidrain?color=18d4ff)](LICENSE)
 
-A live Windows 11 desktop that sits between your wallpaper and your icons: cyberspace as a dark waterfront, with the AI powers as monuments on the far shore and your machine as a small rig in front of them.
+A live Windows 11 desktop between your wallpaper and your icons. Choose the Classic waterfront, switch to the Netrunner terminal, or arrange the same panels into your own desktop.
 
+![Netrunner with a projected cube, telemetry and usage blades](docs/netrunner.png)
 ![Monitor 1: monuments across the water](docs/monitor-0.png)
 ![Monitor 2: your machine, and the shore behind it](docs/monitor-1.png)
 
@@ -23,7 +24,38 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Autostart
 
 Add `-Style` to theme Windows too. To build from source, clone the repo and run the same command; you need [Rust](https://rustup.rs) and the Visual Studio C++ build tools. `install.ps1 -Uninstall` removes it.
 
-## The scene
+## Choose a desktop
+
+Click the gear by Usage or the launchers, then choose **Classic** or **Netrunner**. Press **Ctrl+Alt+Shift+L** to cycle through valid layouts, including your own. The selection survives sign-in. Classic is the default. Netrunner projects a translucent cube in a perspective grid, with live readings on glass panels. It draws the room once per rebuild.
+
+### Make a layout
+
+Choose **Open layouts folder** from the gear. Copy `netrunner.json` to `focus.json`, then open the copy in a text editor. Use letters, digits, underscores and hyphens for the filename. Choose **focus** from the gear. Saving the active file updates the desktop. A bad edit leaves the last working layout visible and writes the error to `~/.acidrain/acidrain.log`.
+
+This example puts two floating panels and an audio strip on every display.
+
+```json
+{
+  "screens": [{
+    "background": "cube",
+    "panels": [
+      { "panel": "machine", "offset": [48, 96], "title": "SYSTEM" },
+      { "panel": "usage", "anchor": "top_right", "offset": [-48, 96], "scale": 0.9, "title": "USAGE" },
+      { "panel": "spectrum", "anchor": "bottom" }
+    ]
+  }]
+}
+```
+
+- Screens run left to right and repeat when there are more displays than entries. At the top level, `single` selects a one-based screen for a single monitor. Both bundled layouts select screen 2.
+- Backgrounds are `city_left`, `city_right` or `cube`. Panels are `clock`, `apps`, `chat`, `machine`, `usage`, `alerts`, `github` and `spectrum`. Omit any you do not need. Chat appears while streaming, and GitHub appears after a successful sync.
+- Anchor at `top_left` (default), `top`, `top_right`, `left`, `center`, `right`, `bottom_left`, `bottom` or `bottom_right`. Offsets move right and down in a 2560 by 1440 design area. Use negative offsets to move left and up.
+- `scale` ranges from 0.25 to 4. A `title` adds a glass frame and a 44-unit header. Keep panels inside the design area without overlap. The spectrum takes `reverse` instead of a title. Use at most one per screen.
+- `group` on apps or alerts selects entries with that `monitor` number in your launcher settings. Defaults are 1 for apps and 2 for alerts.
+
+To preview with synthetic data, run `acidrain --shot shots --demo --pair --layout focus`. Use `acidrain --layout focus` to save the selection. Neither command needs a new build. Missing bundled layouts are restored at startup. Existing files are preserved.
+
+## The Classic scene
 
 ![The scene in motion](docs/motion.gif)
 
@@ -99,7 +131,9 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 
 | | |
 |---|---|
-| Click the gear by the launchers or Usage, or press Ctrl+Alt+Shift+C | Choose a primary color in the Windows picker. OK saves it and generates its complement. Cancel keeps the current palette |
+| Click a gear or press Ctrl+Alt+Shift+S | Choose a layout, open the layouts folder or change the theme color |
+| Ctrl+Alt+Shift+L | Cycle through layouts |
+| Ctrl+Alt+Shift+C | Choose a primary color in the Windows picker. OK saves it and generates its complement. Cancel keeps the current palette |
 | Click the Usage heading | Cycle through usage and forecast pages |
 | Ctrl+Alt+Shift+A | Put your apps in their places. Again to put them back |
 | Click an app name | Open it |
@@ -114,6 +148,7 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 
 | Key | |
 |---|---|
+| `layout` | Layout filename without the extension, such as `classic` or `netrunner` |
 | `primary`, `secondary`, `warning` | The picker pairs opposite hues, or contrasting grays for neutral colors. It preserves the warning color |
 | `text_font`, `display_font` | Any family in `~/.acidrain/fonts` or installed in Windows. Try `Lexend` for text |
 | `house_colors` | 1 gives companies their own colors, 0 paints them all in `primary` |
@@ -135,11 +170,11 @@ Readings stay on your PC. It connects to GitHub through your own `gh`, to Twitch
 
 ## Limits
 
-Built for two 2560x1440 monitors. Other 16:9 sizes scale. Panels use the monitor work area to clear a visible taskbar. A third monitor repeats a scene, and a single monitor shows the second one.
+The bundled scenes target 16:9 monitors. Panels fit the available work area and clear a visible taskbar. On tall or very wide displays, adjust the anchors and scale in a copy of the layout. Different layouts share the same readings, theme and launcher list.
 
 ## Code
 
-`main.rs` loop, windows and clicks. `scene.rs` panels. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `usage.rs` T3 usage feeds. `t3.rs` legacy database fallback. `palette.rs` color picker. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` creates the directory and renders demo images without touching your desktop. Add `--pair` for two 2560 × 1440 views independent of monitor setup.
+`main.rs` loop, windows and clicks. `layout.rs` profiles and placement. `scene.rs` panels. `cube.rs` software projection. `city.rs` the scene. `forms.rs` the monuments. `world.rs` companies, cables and distances. `sys.rs` sensors. `hist.rs` the 24-hour record. `plan.rs` limits, spend and GitHub. `usage.rs` T3 usage feeds. `t3.rs` legacy database fallback. `palette.rs` color picker. `live.rs` OBS and Twitch. `skin.rs` theming and undo. `arrange.rs` window places. `acidrain --shot DIR --demo` creates the directory and renders demo images without touching your desktop. Add `--pair` for two 2560 × 1440 views independent of monitor setup.
 
 ## Credits
 

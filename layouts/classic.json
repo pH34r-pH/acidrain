@@ -1,0 +1,24 @@
+{
+  "single": 2,
+  "screens": [
+    {
+      "background": "city_left",
+      "panels": [
+        { "panel": "clock" },
+        { "panel": "apps", "anchor": "bottom_left", "group": 1 },
+        { "panel": "chat", "anchor": "top_right" },
+        { "panel": "spectrum", "anchor": "bottom", "reverse": true }
+      ]
+    },
+    {
+      "background": "city_right",
+      "panels": [
+        { "panel": "machine" },
+        { "panel": "usage", "anchor": "top_right" },
+        { "panel": "alerts", "anchor": "top_right", "offset": [0, 520], "group": 2 },
+        { "panel": "github", "anchor": "bottom_right" },
+        { "panel": "spectrum", "anchor": "bottom" }
+      ]
+    }
+  ]
+}
