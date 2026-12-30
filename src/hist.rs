@@ -3,7 +3,8 @@ use crate::cfg;
 use std::collections::VecDeque;
 use std::io::Write;
 
-pub const N: usize = 10;
+pub const WATTS: usize = 10; // CPU, RAM, GPU0, GPU1
+pub const N: usize = WATTS + 4;
 pub const CPU: usize = 0;
 pub const MEM: usize = 1;
 pub const GPU: usize = 2; // and 3
@@ -16,6 +17,7 @@ const DAY: usize = 1440;
 const GUESS: [[f32; 3]; N] = [
     [0., 15., 100.], [30., 70., 100.], [0., 5., 100.], [0., 5., 100.], [0., 2e4, 5e7], [0., 5e5, 5e8], [0., 3e4, 2e6],
     [35., 50., 90.], [28., 45., 84.], [28., 45., 84.],
+    [0., 50., 200.], [0., 8., 16.], [0., 20., 150.], [0., 20., 150.],
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -32,7 +34,7 @@ pub struct Hist {
     pub rows: VecDeque<(u32, [f32; N])>,
     pub st: [St; N],
     acc: [f32; N],
-    n: u32,
+    n: [u32; N],
     minute: u32,
     persist: bool,
 }
@@ -67,17 +69,27 @@ pub fn stats(v: &mut [f32]) -> St {
 
 impl Hist {
     fn path() -> std::path::PathBuf {
-        cfg::dir().join("history.bin")
+        cfg::dir().join("history-v2.bin")
     }
     pub fn load() -> Hist {
         let mut h = Hist { persist: true, ..Default::default() };
-        let oldest = (cfg::now() / 60.) as u32 - DAY as u32;
-        let raw = std::fs::read(Self::path()).unwrap_or_default();
+        h.minute = (cfg::now() / 60.) as u32;
+        let oldest = h.minute.saturating_sub(DAY as u32);
+        let raw = match std::fs::read(Self::path()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let old = std::fs::read(cfg::dir().join("history.bin")).unwrap_or_default();
+                let b = migrate(&old);
+                if !b.is_empty() { let _ = cfg::replace(&Self::path(), None, &b); }
+                b
+            }
+            Err(_) => return h,
+        };
         for r in raw.as_chunks::<{4 + 4 * N}>().0 {
             let f = |i: usize| [r[i], r[i + 1], r[i + 2], r[i + 3]];
             let m = u32::from_le_bytes(f(0));
             let v = std::array::from_fn(|i| f32::from_le_bytes(f(4 + i * 4)));
-            if m >= oldest && v.iter().all(|x: &f32| x.is_finite()) {
+            if (oldest..=h.minute).contains(&m) && v.iter().all(|x: &f32| x.is_finite()) {
                 h.rows.push_back((m, v));
             }
         }
@@ -91,8 +103,8 @@ impl Hist {
     /// Adds a reading. Returns true when a minute was completed.
     pub fn add(&mut self, minute: u32, v: [f32; N]) -> bool {
         let mut done = false;
-        if self.minute != minute && self.n > 0 {
-            let row = (self.minute, self.acc.map(|x| x / self.n as f32));
+        if self.minute != minute && self.n[CPU] > 0 {
+            let row = (self.minute, std::array::from_fn(|i| if self.n[i] == 0 { -1. } else { self.acc[i] / self.n[i] as f32 }));
             self.rows.push_back(row);
             while self.rows.front().is_some_and(|r| r.0 + (DAY as u32) < minute) {
                 self.rows.pop_front();
@@ -104,17 +116,18 @@ impl Hist {
             }
             self.recount();
             self.acc = [0.; N];
-            self.n = 0;
+            self.n = [0; N];
             done = true;
         }
         self.minute = minute;
-        self.n += 1;
-        (0..N).for_each(|i| self.acc[i] += v[i]);
+        for (i, x) in v.into_iter().enumerate() {
+            if x >= 0. && x.is_finite() { self.n[i] += 1; self.acc[i] += x; }
+        }
         done
     }
     fn recount(&mut self) {
         for i in 0..N {
-            let mut v: Vec<f32> = self.rows.iter().map(|r| r.1[i]).collect();
+            let mut v: Vec<f32> = self.rows.iter().map(|r| r.1[i]).filter(|v| *v >= 0.).collect();
             self.st[i] = stats(&mut v);
         }
     }
@@ -133,7 +146,7 @@ impl Hist {
         let mut sum = [(0f32, 0u32); 96];
         for (m, v) in &self.rows {
             let ago = (self.minute.saturating_sub(*m) / 15) as usize;
-            if ago < 96 {
+            if ago < 96 && v[i] >= 0. {
                 sum[95 - ago].0 += v[i];
                 sum[95 - ago].1 += 1;
             }
@@ -141,6 +154,18 @@ impl Hist {
         sum.map(|(s, n)| if n > 0 { Some(s / n as f32) } else { None })
     }
 }
+// Preserve utilization but discard the old Radeon-as-CPU proxy. -1 is a gap.
+fn migrate(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in raw.as_chunks::<44>().0 {
+        out.extend_from_slice(&r[..32]);
+        out.extend_from_slice(&(-1f32).to_le_bytes());
+        out.extend_from_slice(&r[36..]);
+        for _ in WATTS..N { out.extend_from_slice(&(-1f32).to_le_bytes()); }
+    }
+    out
+}
+
 fn bytes(r: &(u32, [f32; N])) -> Vec<u8> {
     r.0.to_le_bytes().into_iter().chain(r.1.iter().flat_map(|v| v.to_le_bytes())).collect()
 }
@@ -148,6 +173,19 @@ fn bytes(r: &(u32, [f32; N])) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migration_drops_proxy_and_keeps_gaps() {
+        let old = bytes(&(23, [44.; N]));
+        let new = migrate(&old[..44]);
+        let mut v = [44.; N];
+        v[7] = -1.;
+        v[WATTS..].fill(-1.);
+        assert_eq!(new, bytes(&(23, v)));
+        let mut h = Hist::default();
+        h.add(23, v);
+        h.add(24, v);
+        assert!(h.series(WATTS).iter().all(Option::is_none));
+    }
     #[test]
     fn known_stats() {
         let s = stats(&mut [10., 10., 10., 20., 50.]);

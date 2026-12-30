@@ -1,6 +1,7 @@
 //! What each panel says. Coordinates are local to the widget.
 //! Every mark is a reading: nothing here is decoration pretending to be data.
 mod usage_panel;
+mod machine;
 use crate::cfg::{App, Config};
 use crate::gfx::*;
 use crate::hist::{self, Hist};
@@ -30,6 +31,7 @@ impl Id {
 pub enum Action {
     Stream(crate::live::Intent),
     Statistics,
+    Utility(String),
     Open(String),
     Settings,
     Usage(usize),
@@ -358,7 +360,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 v.push(("RAM", format!("{}{who}", gb(w.s.mem_free)), true));
             }
             for (i, g) in w.s.gpus.iter().enumerate().filter(|g| g.1.temp > 82) {
-                v.push(("Heat", format!("GPU {i} at {}\u{b0}C, {} W", g.temp, g.watts), true));
+                v.push(("Heat", format!("GPU {i} at {}\u{b0}C", g.temp), true));
             }
             if w.s.cpu_temp > 85. {
                 v.push(("Heat", format!("CPU at {:.0}\u{b0}C", w.s.cpu_temp), true));
@@ -412,57 +414,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             }
             c.zones.push((at, Action::Open("https://github.com/issues".into())));
         }
-        Id::Machine => {
-            let have = w.h.rows.len();
-            let g = |i: usize| w.s.gpus.get(i).cloned().unwrap_or_default();
-            let (g0, g1) = (g(0), g(1));
-            let mem = 100. * (1. - w.s.mem_free / w.s.mem_total.max(1.));
-            let deg = |t: f32| if t > 0. { format!("{t:.0}\u{b0}C") } else { String::new() };
-            let pct = |v: f32| format!("{v:.0}%");
-            let rows: [(&str, usize, f32, String, String, bool); 6] = [
-                ("CPU", hist::CPU, w.s.cpu, pct(w.s.cpu), deg(w.s.cpu_temp), w.s.cpu_temp > 85.),
-                ("RAM", hist::MEM, mem, pct(mem), gb(w.s.mem_free), low_memory(w.s)),
-                ("GPU0", hist::GPU, g0.util as f32, pct(g0.util as f32), deg(g0.temp as f32), g0.temp > 82),
-                ("GPU1", hist::GPU + 1, g1.util as f32, pct(g1.util as f32), deg(g1.temp as f32), g1.temp > 82),
-                ("NET", hist::NET, w.s.rx + w.s.tx, rate(w.s.rx + w.s.tx), String::new(), false),
-                ("DISK", hist::DISK, w.s.disk_read + w.s.disk_write, rate(w.s.disk_read + w.s.disk_write), String::new(), false),
-            ];
-            let full = pw - 68.;
-            let visible = |i: usize| !(hist::GPU..=hist::GPU+1).contains(&i) || w.s.gpus.get(i - hist::GPU).is_some_and(|gpu| !gpu.unavailable);
-            let mut bottom = y0;
-            for (j, (name, i, v, text, note, bad)) in rows.into_iter().filter(|row| visible(row.1)).enumerate() {
-                let y = y0 + 44. + j as f32 * 108.;
-                let st = w.h.st[i];
-                let io = i > hist::GPU + 1;
-                c.t(name, x, y, 20., DIM, Rail);
-                c.r(note, x + 206., y, 20., if bad { warn } else { DIM }, Text);
-                c.r(text, r, y + 4., 34., if bad { warn } else { INK }, Head);
-                // Every row shares the same toggle for the extra distribution marks.
-                let ry = y + 50.;
-                let hi = if io { hist::scale(i, st.max.max(v)).max(0.1) } else { 100. };
-                let py = |v: f32| ry - 28. * (hist::scale(i, v) / hi).clamp(0., 1.);
-                let ser = w.h.series(i);
-                for run in ser.iter().enumerate().collect::<Vec<_>>().split(|p| p.1.is_none()).filter(|r| r.len() > 1) {
-                    let mut a: Vec<_> = run.iter().map(|(k, v)| (x + full * *k as f32 / 95., py(v.unwrap()))).collect();
-                    let (first, last) = (a[0].0, a[a.len() - 1].0);
-                    a.extend([(last, ry), (first, ry)]);
-                    c.ops.push(Op::Area { pts: a, col: fade(s, 0x38) });
-                }
-                let (a, b) = (hist::scale(i, st.min), hist::scale(i, st.max));
-                let sx = |v: f32| x + (full - 8.) * if b - a > 1e-3 { ((hist::scale(i, v) - a) / (b - a)).clamp(0., 1.) } else { 0.5 };
-                c.b(x, ry, full, 1.5, 0x40FFFFFF);
-                if have > 0 {
-                    c.b(sx(st.median) + 3., ry - 5., 2., 12., 0xD0FFFFFF);
-                    if w.statistics {
-                        c.b(sx(st.mean) + 3., ry - 7., 2., 16., 0xB0FFFFFF);
-                        c.b(sx(st.mode) + 2., ry - 1., 4., 4., 0xB0FFFFFF);
-                    }
-                }
-                c.b(sx(v) + 1., ry - 8., 6., 18., if bad { warn } else { s });
-                bottom = ry + 12.;
-            }
-            c.zones.push(([x0, y0, pw, bottom - y0], Action::Statistics));
-        }
+        Id::Machine => machine::draw(at,w,c),
     }
 }
 
@@ -496,6 +448,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn power_overlay_and_costs_share_the_machine_panel() {
+        let (c, p, h, mut s) = crate::demo::world();
+        let l = State::default();
+        s.cpu_temp = 0.;
+        let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
+        let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0, group: None, left: false };
+        let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
+        draw(Id::Machine, [0.,0.,440.,700.], &w, &mut rec);
+        assert_eq!(rec.ops.iter().filter(|op| matches!(op, Op::Line{pts,..} if pts.len()==96)).count(), 4);
+        for label in ["PC  /  SINCE BOOT", "OTHER", "1320 rpm", "--\u{b0}C", "170 W", "~$1.24"] {
+            assert!(rec.ops.iter().any(|op| matches!(op, Op::Text{s,..} if s==label)), "{label}");
+        }
+    }
     #[test]
     fn absent_metrics_have_no_fake_zero_or_click_target() {
         let (c, _, h, mut s) = crate::demo::world();

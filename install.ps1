@@ -3,12 +3,14 @@
 Installs acidrain for the current user in ~\.acidrain and starts it. No admin rights needed.
 .PARAMETER Autostart
 Start acidrain when you sign in.
+.PARAMETER Ryzen
+Register the optional windowless AMD reader at sign-in. Requires one administrator approval.
 .PARAMETER Style
 Also theme Windows, Windows Terminal, VS Code and OBS. `acidrain.exe --undo` restores what was there.
 .PARAMETER Uninstall
 Restore theming, remove the startup entry and the program. Your config.json, history and plates stay.
 #>
-param([switch]$Autostart, [switch]$Style, [switch]$Uninstall)
+param([switch]$Ryzen, [switch]$Autostart, [switch]$Style, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 $to = Join-Path $env:USERPROFILE '.acidrain'
 $exe = Join-Path $to 'acidrain.exe'
@@ -25,6 +27,7 @@ function Stop-Acidrain {
 }
 
 if ($Uninstall) {
+    if ($Ryzen) { & (Join-Path $PSScriptRoot 'tools\Manage-Ryzen.ps1') -Action Remove }
     if (Test-Path $exe) {
         Invoke-AcidrainOption '--undo'
         Invoke-AcidrainOption '--no-autostart'
@@ -47,10 +50,12 @@ if (-not (Test-Path $new)) {
 New-Item -ItemType Directory -Force $to | Out-Null
 Stop-Acidrain
 Copy-Item $new $exe -Force
+Copy-Item (Join-Path $PSScriptRoot 'rates') $to -Recurse -Force
 Copy-Item (Join-Path $PSScriptRoot 'fonts') $to -Recurse -Force
 # Plates you have already, painted by you or not, stay as they are.
 if (-not (Test-Path (Join-Path $to 'plates'))) { Copy-Item (Join-Path $PSScriptRoot 'plates') $to -Recurse }
-if ($Autostart) { Invoke-AcidrainOption '--autostart' }
+if ($Autostart -or $Ryzen) { Invoke-AcidrainOption '--autostart' }
 if ($Style) { Invoke-AcidrainOption '--style' }
 Start-Process $exe -WindowStyle Hidden
+if ($Ryzen) { & (Join-Path $PSScriptRoot 'tools\Manage-Ryzen.ps1') -Action Install }
 Write-Output "acidrain is running from $to. Settings: $to\config.json"
