@@ -22,7 +22,7 @@ unsafe extern "system" fn show_picker(h: HWND, msg: u32, _: WPARAM, _: LPARAM) -
 }
 
 #[derive(Default)]
-pub struct Picker(Option<JoinHandle<Option<u32>>>);
+pub struct Picker(Option<JoinHandle<Option<serde_json::Value>>>);
 
 fn swap(rgb: u32) -> u32 {
     (rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16 & 0xff)
@@ -41,11 +41,27 @@ fn complement(rgb: u32) -> u32 {
 }
 
 impl Picker {
-    pub fn open(&mut self, rgb: u32) {
+    pub fn busy(&self) -> bool {
+        self.0.is_some()
+    }
+    pub fn open(&mut self, rgb: u32, menu: Option<String>) {
         if self.0.is_some() {
             return;
         }
         self.0 = Some(std::thread::spawn(move || {
+            if let Some(name) = menu {
+                match settings(&name) {
+                    Ok(Choice::Color) => {}
+                    Ok(Choice::Layout(layout)) => {
+                        return Some(serde_json::json!({"layout":layout}))
+                    }
+                    Ok(Choice::Cancel) => return None,
+                    Err(e) => {
+                        crate::cfg::report(e);
+                        return None;
+                    }
+                }
+            }
             let mut custom = [COLORREF(0xffffff); 16];
             custom[0] = COLORREF(swap(rgb));
             custom[1] = COLORREF(swap(complement(rgb)));
@@ -57,9 +73,13 @@ impl Picker {
                 lpfnHook: Some(show_picker),
                 ..Default::default()
             };
-            unsafe { ChooseColorW(&mut dialog) }
-                .as_bool()
-                .then(|| swap(dialog.rgbResult.0))
+            if !unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+                return None;
+            }
+            let rgb = swap(dialog.rgbResult.0);
+            Some(
+                serde_json::json!({"primary":format!("#{rgb:06x}"), "secondary":format!("#{:06x}", complement(rgb))}),
+            )
         }));
     }
 
@@ -67,10 +87,86 @@ impl Picker {
         if !self.0.as_ref()?.is_finished() {
             return None;
         }
-        let rgb = self.0.take()?.join().ok()??;
-        Some(
-            serde_json::json!({"primary":format!("#{rgb:06x}"), "secondary":format!("#{:06x}", complement(rgb))}),
-        )
+        self.0.take()?.join().ok()?
+    }
+}
+
+enum Choice {
+    Color,
+    Layout(String),
+    Cancel,
+}
+
+fn settings(active: &str) -> windows::core::Result<Choice> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let layouts = crate::layout::names();
+    unsafe {
+        let mut at = POINT::default();
+        GetCursorPos(&mut at)?;
+        let menu = CreatePopupMenu()?;
+        let result = (|| {
+            AppendMenuW(menu, MF_STRING, 1, w!("Theme color..."))?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            for (i, name) in layouts.iter().enumerate() {
+                let valid = crate::layout::Layout::load(name).is_ok();
+                let mut flags = MF_STRING;
+                if !valid {
+                    flags |= MF_GRAYED
+                }
+                if active == name {
+                    flags |= MF_CHECKED
+                }
+                let label = match name.as_str() {
+                    "classic" => "Classic",
+                    "netrunner" => "Netrunner",
+                    _ => name,
+                };
+                AppendMenuW(menu, flags, 3 + i, &HSTRING::from(label))?;
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            AppendMenuW(menu, MF_STRING, 2, w!("Open layouts folder"))?;
+            // The non-activating desktop belongs to another thread. Give the
+            // popup its own owner so the render loop stays responsive.
+            let owner = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("AcidRain"),
+                WS_POPUP,
+                at.x,
+                at.y,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let _ = SetForegroundWindow(owner);
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                at.x,
+                at.y,
+                Some(0),
+                owner,
+                None,
+            )
+            .0;
+            let _ = DestroyWindow(owner);
+            Ok(match id {
+                1 => Choice::Color,
+                2 => {
+                    crate::open(&crate::cfg::dir().join("layouts").to_string_lossy());
+                    Choice::Cancel
+                }
+                n if n >= 3 => Choice::Layout(layouts[n as usize - 3].clone()),
+                _ => Choice::Cancel,
+            })
+        })();
+        let _ = DestroyMenu(menu);
+        result
     }
 }
 

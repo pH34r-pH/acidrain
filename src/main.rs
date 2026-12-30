@@ -3,6 +3,8 @@
 mod arrange;
 mod audio;
 mod cfg;
+mod layout;
+mod cube;
 mod city;
 mod demo;
 mod forms;
@@ -19,6 +21,7 @@ mod usage;
 mod world;
 
 use cfg::Config;
+use layout::{Background, Layout, Placement};
 use city::{City, Colors, Flow};
 use gfx::*;
 use hist::Hist;
@@ -51,18 +54,22 @@ const BARS: usize = 40;
 
 struct View {
     id: Id,
-    at: [f32; 4],
+    place: Placement,
+    title: Option<String>,
+    group: Option<usize>,
+    dirty: bool,
     ops: Vec<Op>,
     zones: Vec<([f32; 4], Action)>,
 }
 struct Screen {
-    side: usize,
+    background: Background,
+    equalizer: Option<(Px, bool)>,
+    skip: Vec<Px>,
     rect: RECT,
     work: RECT,
     spectrum: Option<Dib>,
-    scale: f32,
     win: HWND,
-    wall: Option<City>,
+    wall: Option<Wall>,
     views: Vec<View>,
     bars: [i32; BARS],
     covered: bool,
@@ -80,41 +87,72 @@ impl Skin {
     }
 }
 
-impl Screen {
-    fn px(&self, r: [f32; 4]) -> Px {
-        let f = |v: f32| (v * self.scale).round() as i32;
-        Px { x: f(r[0]), y: f(r[1]), w: f(r[2]), h: f(r[3]) }
+enum Wall {
+    City(Box<City>),
+    Cube(Dib),
+}
+impl Wall {
+    fn tint(&self, d: &mut Dib, r: Px) {
+        match self {
+            Self::City(city) => city.tint(d,r),
+            Self::Cube(image) => image.blit(d.dc,0,0,r.w,r.h,r.x,r.y),
+        }
     }
-    /// Builds the city only when its geometry or colors change.
-    fn build(&mut self, k: &Skin, c: &Config, bare: bool) -> Result<()> {
+}
+
+impl Screen {
+    fn arrange(&mut self, display: &layout::Display) {
+        self.background = display.background;
+        self.equalizer = None;
+        self.views.clear();
+        self.skip.clear();
+        for slot in &display.panels {
+            let place = slot.place(self.rect,self.work);
+            if slot.panel == Id::Spectrum {
+                self.equalizer = Some((place.rect,slot.reverse));
+            } else {
+                self.views.push(View { id: slot.panel, place, title: slot.title.clone(), group: slot.group, dirty: true, ops: vec![], zones: vec![] });
+            }
+        }
+    }
+    fn build(&mut self, k: &Skin, c: &Config, ink: &Ink, bare: bool) -> Result<()> {
         let (w, h) = (self.rect.right - self.rect.left, self.rect.bottom - self.rect.top);
         let colors = Colors { primary: k.primary, secondary: k.secondary, warning: k.warning, house: c.house_colors.clamp(0., 1.) };
-        // Chat comes and goes, so it brings its own shade.
-        let quiet: Vec<_> = self.views.iter().filter(|v| v.id != Id::Chat).map(|v| v.at).collect();
-        self.wall = None; // free the old one first
-        self.wall = Some(City::new(self.side, w, h, colors, c.home, &quiet, bare)?);
+        self.wall = Some(match self.background {
+            Background::Cube => Wall::Cube(cube::render(ink,w,h,colors,
+                self.views.iter().filter(|v| v.title.is_some() && v.id!=Id::Chat).map(|v| v.place.rect))?),
+            background => {
+                let scale = 1440. / h as f32;
+                let quiet: Vec<_> = self.views.iter().filter(|v| v.id != Id::Chat).map(|v| {
+                    let r = v.place.rect;
+                    [r.x, r.y, r.w, r.h].map(|n| n as f32 * scale)
+                }).collect();
+                let side = usize::from(background == Background::CityRight);
+                Wall::City(Box::new(City::new(side,w,h,colors,c.home,&quiet,bare)?))
+            }
+        });
         Ok(())
     }
     fn clip_panels(&self, dc: HDC) {
-        for v in self.views.iter().filter(|v| !v.ops.is_empty()) {
-            let r = self.px(v.at);
+        for r in &self.skip {
             unsafe { ExcludeClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h) };
         }
     }
     /// Keeps wall and particle drawing out from under the visible panels and the bars.
     fn clip(&self, dc: HDC) {
         self.clip_panels(dc);
-        unsafe {
-            let r = self.px(scene::EQ);
-            ExcludeClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h);
+        if let Some((r, _)) = self.equalizer {
+            unsafe {
+                ExcludeClipRect(dc, r.x, r.y, r.x + r.w, r.y + r.h);
+            }
         }
     }
     /// Moves the light in the wall by `dt` seconds.
     fn animate(&mut self, dc: HDC, f: &Flow, dt: f32, amount: f32) {
+        if !matches!(self.wall, Some(Wall::City(_))) { return; }
         self.clip(dc);
-        let skip: Vec<Px> = self.views.iter().filter(|v| !v.ops.is_empty()).map(|v| self.px(v.at)).collect();
-        if let Some(w) = &mut self.wall {
-            w.animate(dc, f, dt, amount, &skip);
+        if let Some(Wall::City(w)) = &mut self.wall {
+            w.animate(dc, f, dt, amount, &self.skip);
         }
         Self::unclip(dc);
     }
@@ -126,24 +164,30 @@ impl Screen {
     /// Repaints the wall. Panels are redrawn right after, on top of their new background.
     fn paint_wall(&mut self, dc: HDC) {
         self.clip_panels(dc);
-        if let Some(w) = &self.wall {
-            w.show(dc);
+        match &self.wall {
+            Some(Wall::City(w)) => w.show(dc),
+            Some(Wall::Cube(d)) => d.blit(dc,0,0,d.w,d.h,0,0),
+            None => {}
         }
         Self::unclip(dc);
-        self.views.iter_mut().filter(|v| !v.ops.is_empty()).for_each(|v| v.ops = vec![Op::Rect { x: 0., y: 0., w: 0., h: 0., col: 0 }]);
+        for v in &mut self.views { v.dirty = !v.ops.is_empty(); }
         self.bars = [-1; BARS];
     }
     fn paint_panels(&mut self, dc: HDC, ink: &Ink, w: &World) -> Result<()> {
         let mut status = Ok(());
-        for i in 0..self.views.len() {
-            let v = &mut self.views[i];
-            let mut rec = scene::Rec { ink, ops: vec![], zones: vec![] };
-            scene::draw(v.id, v.at, w, &mut rec);
-            if rec.ops == v.ops {
+        for v in &mut self.views {
+            let mut rec = scene::Rec { ink, ops: Vec::with_capacity(v.ops.len()), zones: Vec::with_capacity(v.zones.len()) };
+            let left = v.place.rect.x + v.place.rect.w/2 < (self.rect.right-self.rect.left)/2;
+            let panel = World { group: v.group, left, ..*w };
+            scene::draw(v.id, v.place.content, &panel, &mut rec);
+            if let Some(title) = &v.title {
+                if !rec.ops.is_empty() { scene::glass(&mut rec, v.place.content, title, w.c); }
+            }
+            if !v.dirty && rec.ops == v.ops {
                 v.zones = rec.zones;
                 continue;
             }
-            let r = self.px(self.views[i].at);
+            let r = v.place.rect;
             let mut d = match Dib::new(r.w, r.h) {
                 Ok(d) => d,
                 Err(e) => { status = Err(e); continue; }
@@ -151,8 +195,7 @@ impl Screen {
             if let Some(w) = &self.wall {
                 w.tint(&mut d, r);
             }
-            let v = &mut self.views[i];
-            let result = ink.draw(&mut d, (v.at[0], v.at[1]), self.scale, &rec.ops)
+            let result = ink.draw(&mut d, (0., 0.), v.place.scale, &rec.ops)
                 .and_then(|()| unsafe { BitBlt(dc, r.x, r.y, r.w, r.h, Some(d.dc), 0, 0, SRCCOPY) });
             if let Err(e) = result {
                 // Don't cache an unpresented frame or starve the other panels.
@@ -161,12 +204,15 @@ impl Screen {
             }
             v.zones = rec.zones;
             v.ops = rec.ops;
+            v.dirty = false;
         }
+        self.skip.clear();
+        self.skip.extend(self.views.iter().filter(|v| !v.ops.is_empty()).map(|v| v.place.rect));
         status
     }
     /// Bass meets at the gap between the monitors. Only bars that moved are redrawn.
     fn paint_bars(&mut self, dc: HDC, level: &[f32], c: &Skin) -> Result<()> {
-        let a = self.px(scene::EQ);
+        let Some((a, reverse)) = self.equalizer else {return Ok(())};
         let pitch = a.w as f32 / BARS as f32;
         let bw = ((pitch * 0.38) as i32).max(1);
         if self.spectrum.as_ref().is_none_or(|d| (d.w, d.h) != (bw, a.h)) {
@@ -174,8 +220,8 @@ impl Screen {
         }
         let d = self.spectrum.as_mut().unwrap();
         for i in 0..BARS {
-            let k = if self.side == 0 { BARS - 1 - i } else { i };
-            let h = 4 + (level[k] * (a.h - 4) as f32) as i32;
+            let k = if reverse { BARS - 1 - i } else { i };
+            let h = (4 + (level[k] * (a.h - 4) as f32) as i32).clamp(1, a.h);
             if h == self.bars[i] {
                 continue;
             }
@@ -220,28 +266,14 @@ fn work_area(rect: RECT) -> RECT {
     }
 }
 
-fn panel_rect([x,y,w,h]: [f32;4], monitor: RECT, work: RECT, scale: f32) -> [f32;4] {
-    let left = (work.left - monitor.left) as f32 / scale;
-    let top = (work.top - monitor.top) as f32 / scale;
-    let right = (work.right - monitor.left) as f32 / scale;
-    let bottom = (work.bottom - monitor.top) as f32 / scale;
-    let x = if x == 0. { left } else { right - (2560. - x) };
-    let (y,h) = if h == 1440. { (top, bottom - top) }
-        else if y + h == 1440. { (bottom - h, h) } else { (top + y, h) };
-    [x, y, w, h]
-}
-
-fn screens(pair: bool) -> Vec<Screen> {
+fn screens(pair: bool, layout: &Layout) -> Vec<Screen> {
     let m = if pair { vec![RECT { right: 2560, bottom: 1440, ..Default::default() }; 2] } else { monitors() };
-    let one = m.len() == 1;
     let make = |(i, r): (usize, &RECT)| {
-        let side = if one { 1 } else { i % 2 };
+        let display = layout.screen(i,m.len());
         let work = if pair { *r } else { work_area(*r) };
-        let scale = (r.bottom - r.top) as f32 / 1440.;
-        let views = scene::panels(side).iter().map(|(id, at)| View {
-            id: *id, at: panel_rect(*at, *r, work, scale), ops: vec![], zones: vec![],
-        }).collect();
-        Screen { side, rect: *r, work, spectrum: None, scale, win: HWND::default(), wall: None, views, bars: [-1; BARS], covered: false, game: false }
+        let mut s = Screen { background: display.background, equalizer: None, skip: vec![], rect: *r, work, spectrum: None, win: HWND::default(), wall: None, views: vec![], bars: [-1; BARS], covered: false, game: false };
+        s.arrange(display);
+        s
     };
     m.iter().enumerate().map(make).collect()
 }
@@ -366,8 +398,10 @@ fn hover(list: &[Screen]) -> Option<Action> {
         let mut p = POINT::default();
         GetCursorPos(&mut p).ok()?;
         let s = list.iter().find(|s| p.x >= s.rect.left && p.x < s.rect.right && p.y >= s.rect.top && p.y < s.rect.bottom)?;
-        let (x, y) = ((p.x - s.rect.left) as f32 / s.scale, (p.y - s.rect.top) as f32 / s.scale);
-        let hit = s.views.iter().flat_map(|v| &v.zones).find(|(z, _)| x >= z[0] && x < z[0] + z[2] && y >= z[1] && y < z[1] + z[3])?;
+        let hit = s.views.iter().find_map(|v| {
+            let (x,y) = v.place.local(p.x-s.rect.left,p.y-s.rect.top);
+            v.zones.iter().find(|(z,_)| x>=z[0] && x<z[0]+z[2] && y>=z[1] && y<z[1]+z[3])
+        })?;
         let mut n = [0u16; 32];
         let len = GetClassNameW(GetAncestor(WindowFromPoint(p), GA_ROOT), &mut n) as usize;
         matches!(String::from_utf16_lossy(&n[..len]).as_str(), "Progman" | "WorkerW").then(|| hit.1.clone())
@@ -417,7 +451,7 @@ fn io_error(e: std::io::Error) -> Error {
 }
 
 /// Render offscreen. The optional pair is independent of the host display layout.
-fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool) -> Result<()> {
+fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool, profile: Option<&str>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(io_error)?;
     let (c, p, h, s) = if fake {
         demo::world()
@@ -434,7 +468,12 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool) -> Result
     let ink = ink_of(&c)?;
     let mut l = live::State { obs: true, scene: "Demo scene".into(), mic_muted: Some(false), ..Default::default() };
     let k = Skin::of(&c);
-    let mut list = screens(pair);
+    let layout = match profile {
+        Some(name) => Layout::load(name),
+        None if fake || bare => Layout::builtin("classic"),
+        None => Layout::load(&c.layout),
+    }.map_err(io_error)?;
+    let mut list = screens(pair,&layout);
     if list.is_empty() {
         return Err(Error::new(E_FAIL, "No monitors to render"));
     }
@@ -448,7 +487,7 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool) -> Result
             l.chat = [("demo_one", "demo message, short"), ("demo_two", "a longer demo message that has to wrap onto a second line to prove that wrapping works"), ("demo_three", "gg")].map(|(a, b)| (a.to_string(), b.to_string())).into();
         }
         for (i, sc) in list.iter_mut().enumerate() {
-            sc.build(&k, &c, bare)?;
+            sc.build(&k, &c, &ink, bare)?;
             let mut out = Dib::new(sc.rect.right - sc.rect.left, sc.rect.bottom - sc.rect.top)?;
             sc.paint_wall(out.dc);
             if bare {
@@ -457,7 +496,7 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool) -> Result
                 out.save_bmp(&dir.join(format!("block-{i}{name}.bmp"))).map_err(io_error)?;
                 continue;
             }
-            let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false, usage_page: 0 };
+            let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false, usage_page: 0, group: None, left: false };
             sc.paint_panels(out.dc, &ink, &world)?;
             let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..24).map(|i| 0.1 + 0.7 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![(0.18, 0.2), (0.74, 0.77)], memory: 0.61, low_memory: false, hot: [false; 3], links: [("OpenAI", 6), ("Anthropic", 4), ("Microsoft", 3)].into() };
             (0..90).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
@@ -482,9 +521,18 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         let _ = RegisterHotKey(None, 1, keys, b'C' as u32);
         let _ = RegisterHotKey(None, 2, keys, b'A' as u32);
         let mut places = arrange::Saved::new();
+        let _ = RegisterHotKey(None, 3, keys, b'L' as u32);
+        let _ = RegisterHotKey(None, 4, keys, b'S' as u32);
         let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         let mut c = Config::load();
+        if let Err(e) = layout::install() { cfg::report(e); }
+        let mut layout = Layout::load(&c.layout).unwrap_or_else(|e| {
+            cfg::report(format!("Using built-in Classic ({e})"));
+            Layout::builtin("classic").expect("embedded Classic layout")
+        });
+        let profile_time = |name: &str| layout::path(name).ok().and_then(|p| mtime(&p));
+        let mut layout_time = profile_time(&c.layout);
         let mut k = Skin::of(&c);
         let (mut p, mut h, mut ink, mut stats) = (Plan::load(), Hist::load(), ink_of(&c)?, Stats::new());
         let (shared, tell) = live::spawn(c.twitch.clone());
@@ -505,15 +553,23 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         let mut usage_page = 0;
         let mut picker = palette::Picker::default();
         let mut retry_frame = false;
+        let mut retry_build = false;
         let mut last_frame = Instant::now();
+        let mut calm = false;
+        let mut spectrum_visible = false;
         loop {
             let mut change = false;
+            let mut switch = false;
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_HOTKEY && m.wParam.0 == 2 {
                     places = arrange::toggle(&c, &monitors(), std::mem::take(&mut places));
                 } else if m.message == WM_HOTKEY && m.wParam.0 == 1 {
                     change = true;
+                } else if m.message == WM_HOTKEY && m.wParam.0 == 3 {
+                    switch = true;
+                } else if m.message == WM_HOTKEY && m.wParam.0 == 4 {
+                    picker.open(Config::color(&c.primary), Some(c.layout.clone()));
                 }
                 DispatchMessageW(&m);
             }
@@ -522,12 +578,12 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
             // Reading the button state each pass also clears clicks made elsewhere.
             let main_button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 { VK_LBUTTON } else { VK_RBUTTON };
             let click = GetAsyncKeyState(main_button.0 as i32) & 1 != 0;
-            let over = if click { hover(&list) } else { None };
+            let over = if click && !picker.busy() { hover(&list) } else { None };
             let mut redraw = false;
             if let (true, Some(a)) = (click, &over) {
                 redraw = true;
                 match a {
-                    Action::Settings => change = true,
+                    Action::Settings => picker.open(Config::color(&c.primary),Some(c.layout.clone())),
                     Action::Usage(page) => usage_page = *page,
                     Action::Open(w) => open(w),
                     Action::Statistics => statistics = !statistics,
@@ -538,13 +594,23 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     }
                 }
             }
+            if switch && !picker.busy() {
+                let names = layout::names();
+                let at = names.iter().position(|v| *v == c.layout).map_or(0, |i| i+1);
+                if let Some(name) = names.iter().cycle().skip(at).take(names.len()).find(|name| Layout::load(name).is_ok()) {
+                    match c.update(serde_json::json!({"layout":name})) {
+                        Ok(()) => { c_time = None; redraw = true; }
+                        Err(e) => cfg::report(e),
+                    }
+                }
+            }
             if change {
-                picker.open(Config::color(&c.primary));
+                picker.open(Config::color(&c.primary),None);
             }
             if let Some(patch) = picker.selected() {
                 match c.update(patch) {
                     Ok(()) => { c_time = None; redraw = true; }
-                    Err(e) => cfg::report(format!("Palette change skipped ({e})")),
+                    Err(e) => cfg::report(format!("Settings change skipped ({e})")),
                 }
             }
 
@@ -554,7 +620,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 let due = now >= next;
                 if due { next = now + Duration::from_millis(1000); }
                 let mut fresh = std::mem::take(&mut retry_frame) || repaint;
-                let mut rebuild = false;
+                let mut rebuild = std::mem::take(&mut retry_build);
+                let mut relayout = false;
                 let t = mtime(&Config::path());
                 if t != c_time {
                     c_time = t;
@@ -562,8 +629,9 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         Err(e) => cfg::report(format!("Keeping last valid config.json ({e})")),
                         Ok(new) => {
                             let was = std::mem::replace(&mut c, new);
+                            relayout = c.layout != was.layout;
                             let colors = (&c.primary, &c.secondary, &c.warning) != (&was.primary, &was.secondary, &was.warning);
-                            rebuild = colors || c.house_colors != was.house_colors || c.home != was.home;
+                            rebuild |= colors || c.house_colors != was.house_colors || c.home != was.home;
                             k = Skin::of(&c);
                             if c.twitch != was.twitch {
                                 shared.lock().unwrap().set_channel(&c.twitch);
@@ -581,6 +649,20 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                                 style(None);
                             }
                         }
+                    }
+                }
+                let time = profile_time(&c.layout);
+                if relayout || time != layout_time {
+                    layout_time = time;
+                    match Layout::load(&c.layout) {
+                        Ok(new) => {
+                            layout = new;
+                            usage_page = 0;
+                            let count = list.len();
+                            for (i,s) in list.iter_mut().enumerate() { s.arrange(layout.screen(i,count)); }
+                            rebuild = true;
+                        }
+                        Err(e) => cfg::report(format!("Keeping last valid desktop ({e})")),
                     }
                 }
                 let t = mtime(&Plan::path());
@@ -607,7 +689,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     || list.iter().any(|s| work_area(s.rect) != s.work))) {
                     // First run, Explorer restart or display change.
                     list.iter().for_each(|s| drop(DestroyWindow(s.win)));
-                    list = screens(false);
+                    list = screens(false,&layout);
                     if list.is_empty() || list.iter_mut().any(|s| attach(s).map_err(|e| log(&e)).is_err()) {
                         list.iter().for_each(|s| drop(DestroyWindow(s.win)));
                         list.clear();
@@ -627,11 +709,17 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 if due && (awake || beat % 5 == 0) {
                     stats.tick();
                     h.add((cfg::now() / 60.) as u32, readings(&stats));
-                    f = flow(&h, &stats);
+                    if list.iter().any(|s| s.background != Background::Cube && !s.covered) {
+                        f = flow(&h, &stats);
+                    }
                 }
                 if rebuild {
                     for s in &mut list {
-                        s.build(&k, &c, false)?;
+                        // A failed projection keeps the previous wall alive.
+                        if let Err(e) = s.build(&k, &c, &ink, false) {
+                            retry_build = true;
+                            log(&e);
+                        }
                     }
                     fresh = true;
                 }
@@ -649,7 +737,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     if fresh {
                         s.paint_wall(dc);
                     }
-                    let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed, statistics, usage_page };
+                    let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed, statistics, usage_page, group: None, left: false };
                     let r = s.paint_panels(dc, &ink, &w);
                     ReleaseDC(Some(s.win), dc);
                     if let Err(e) = r {
@@ -657,26 +745,27 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         log(&e);
                     }
                 }
-                if !awake {
+                spectrum_visible = list.iter().any(|s| !s.covered && s.equalizer.is_some());
+                if !spectrum_visible {
                     sound.stop();
-                } else if beat % 4 == 0 {
+                } else if beat % 4 == 0 || rebuild {
                     sound.follow();
                 }
                 if due {
                     beat += 1;
+                    let mut fx = BOOL(1);
+                    let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut fx as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+                    calm = !fx.as_bool();
                 }
             }
 
-            let awake = list.iter().any(|s| !s.covered);
-            // Windows' "Animation effects" switch turns off the atmosphere. Readings still move.
-            let mut fx = BOOL(1);
-            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut fx as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-            let calm = !fx.as_bool();
+            let moving = |s: &Screen| !s.covered && (s.background != Background::Cube || s.equalizer.is_some());
+            let awake = list.iter().any(moving);
             let dt = last_frame.elapsed().as_secs_f32().min(0.2);
             last_frame = Instant::now();
             if awake {
-                sound.poll();
-                for s in list.iter_mut().filter(|s| !s.covered) {
+                if spectrum_visible { sound.poll(); }
+                for s in list.iter_mut().filter(|s| moving(s)) {
                     let dc = GetDC(Some(s.win));
                     if dc.is_invalid() {
                         retry_frame = true;
@@ -693,7 +782,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 let _ = GdiFlush();
             }
             // A full-screen game on another monitor gets priority.
-            let ms: i64 = if !awake { 1000 } else if list.iter().any(|s| s.game) { 120 } else { 62 };
+            let ms: i64 = if !awake && list.iter().any(|s| !s.covered) { 100 } else if !awake { 1000 } else if list.iter().any(|s| s.game) { 120 } else { 62 };
             SetWaitableTimer(timer, &(-(ms * 10_000)), 0, None, None, false)?;
             if MsgWaitForMultipleObjectsEx(Some(&[quit, timer]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 {
                 break;
@@ -739,11 +828,14 @@ fn main() {
             }
             return;
         }
+        let profile = args.iter().position(|a| a == "--layout").map(|i| args.get(i+1).map_or("", String::as_str));
         let result = if let Some(i) = args.iter().position(|a| a == "--shot") {
             if let Some(t) = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)).and_then(|s| cfg::parse_time(s)) {
                 let _ = cfg::AT.set(t);
             }
-            shot(Path::new(args.get(i + 1).map_or(".", |s| s)), has("--demo"), if has("--frames") { 60 } else { 0 }, has("--bare"), has("--pair"))
+            shot(Path::new(args.get(i + 1).map_or(".", |s| s)), has("--demo"), if has("--frames") { 60 } else { 0 }, has("--bare"), has("--pair"), profile)
+        } else if let Some(name) = profile {
+            Layout::load(name).and_then(|_| Config::init()?.update(serde_json::json!({"layout":name}))).map_err(io_error)
         } else {
             // One instance at a time: ask the old one to leave, then take its place.
             let Ok(quit) = CreateEventW(None, false, false, w!("Local\\acidrain-quit")) else { return };
@@ -765,22 +857,6 @@ fn main() {
         if let Err(e) = result {
             log(&e);
             std::process::exit(1);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interactive_panels_stay_inside_work_area() {
-        let display = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
-        let work = RECT { left: -1880, top: 0, right: 0, bottom: 1020 };
-        for &(_, at) in scene::panels(0).iter().chain(scene::panels(1)) {
-            let [x,y,w,h] = panel_rect(at,display,work,0.75);
-            assert!(x * 0.75 >= 39.9 && (x+w)*0.75 <= 1920.1);
-            assert!(y >= 0. && (y+h)*0.75 <= 1020.1);
         }
     }
 }

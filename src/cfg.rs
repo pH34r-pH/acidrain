@@ -44,6 +44,7 @@ pub struct Slot {
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    pub layout: String,
     pub primary: String,
     pub secondary: String,
     pub warning: String,
@@ -72,6 +73,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            layout: "classic".into(),
             primary: "#ff2e4d".into(),
             secondary: "#19d3ff".into(),
             warning: "#ff2e4d".into(),

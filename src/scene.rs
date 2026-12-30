@@ -1,4 +1,4 @@
-//! What each panel says. Coordinates are a 2560x1440 design space per monitor.
+//! What each panel says. Coordinates are local to the widget.
 //! Every mark is a reading: nothing here is decoration pretending to be data.
 mod usage_panel;
 use crate::cfg::{App, Config};
@@ -8,15 +8,23 @@ use crate::live::State;
 use crate::plan::{self, Plan, SPANS};
 use crate::sys::Stats;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
 pub enum Id {
-    Clock,
-    Apps,
-    Chat,
-    Limits,
-    Act,
-    Git,
-    Machine,
+    Clock, Apps, Chat,
+    #[serde(rename="usage")] Limits,
+    #[serde(rename="alerts")] Act,
+    #[serde(rename="github")] Git,
+    Machine, Spectrum,
+}
+impl Id {
+    pub fn size(self)->(f32,f32) {
+        match self {
+            Self::Clock => (700.,330.), Self::Apps => (820.,140.), Self::Chat => (700.,1440.),
+            Self::Limits => (980.,520.), Self::Act => (720.,230.), Self::Git => (700.,210.),
+            Self::Machine => (440.,700.), Self::Spectrum => (800.,128.),
+        }
+    }
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
@@ -26,16 +34,6 @@ pub enum Action {
     Settings,
     Usage(usize),
 }
-pub const EQ: [f32; 4] = [880., 1312., 800., 128.];
-/// The two monitors are deliberately different. Only the equalizer mirrors.
-pub fn panels(side: usize) -> &'static [(Id, [f32; 4])] {
-    if side == 0 {
-        &[(Id::Clock, [0., 0., 700., 330.]), (Id::Apps, [0., 1300., 820., 140.]), (Id::Chat, [1860., 0., 700., 1440.])]
-    } else {
-        &[(Id::Machine, [0., 0., 440., 700.]), (Id::Limits, [1580., 0., 980., 520.]), (Id::Act, [1840., 520., 720., 230.]), (Id::Git, [1860., 1230., 700., 210.])]
-    }
-}
-
 pub struct World<'a> {
     pub s: &'a Stats,
     pub h: &'a Hist,
@@ -47,6 +45,8 @@ pub struct World<'a> {
     pub armed: bool,
     pub statistics: bool,
     pub usage_page: usize,
+    pub group: Option<usize>,
+    pub left: bool,
 }
 pub struct Rec<'a> {
     pub ink: &'a Ink,
@@ -78,9 +78,8 @@ impl Rec<'_> {
         self.ops.push(Op::Rect { x, y, w, h, col });
     }
     /// Darkens toward the screen edge the panel sits on, so text reads without a box around it.
-    fn edge(&mut self, at: [f32; 4]) {
+    fn edge(&mut self, at: [f32; 4], left: bool) {
         let [x, y, w, h] = at;
-        let left = x < 1280.;
         let (from, to) = if left { (x, x + w) } else { (x + w, x) };
         let mid = y + h / 2.;
         self.ops.push(Op::Shade { at, from: (from, mid), to: (to, mid), a: 0.80 });
@@ -145,6 +144,31 @@ fn gear(c: &mut Rec, x: f32, y: f32, col: u32) {
     c.zones.push(([x - 25., y - 25., 50., 50.], Action::Settings));
 }
 
+/// The frame and its content share a local coordinate space, including hit zones.
+pub fn glass(c: &mut Rec, [_,top,w,h]: [f32;4], title: &str, config: &Config) {
+    let h = h+top;
+    let accent = Config::color(&config.secondary);
+    let hot = Config::color(&config.primary);
+    let mut body = std::mem::take(&mut c.ops);
+    body.retain(|op| !matches!(op, Op::Shade{..}));
+    let shape = vec![(1.,1.),(w-28.,1.),(w-1.,28.),(w-1.,h-1.),(18.,h-1.),(1.,h-18.),(1.,1.)];
+    c.ops.push(Op::Area { pts: shape.clone(), col: 0xbc03101b });
+    c.ops.push(Op::Area { pts: vec![(2.,2.),(w-28.,2.),(w-2.,28.),(w-2.,top),(2.,top)], col: fade(accent,36) });
+    c.ops.push(Op::Area { pts: vec![(2.,top),(w*0.73,top),(w*0.38,h-2.),(19.,h-2.),(2.,h-19.)], col: 0x0855dfff });
+    c.ops.push(Op::Line { pts: shape, col: fade(accent,160), w: 1.6 });
+    c.ops.push(Op::Line { pts: vec![(2.,h-19.),(2.,2.),(w*0.47,2.)], col: 0xb7c5f9ff, w: 2. });
+    c.b(2.,top,w-4.,1.,fade(accent,120));
+    c.b(2.,2.,6.,top-2.,hot);
+    for i in 0..5 {
+        let x=w-44.-i as f32*10.;
+        c.ops.push(Op::Line {pts:vec![(x-6.,29.),(x,15.)],col:fade(accent,210-i*33),w:4.});
+    }
+    let title = c.fit(title,w-150.,18.,Rail);
+    c.t(title,30.,29.,18.,INK,Rail);
+    c.b(w-90.,h-3.,88.,2.,accent);
+    c.ops.append(&mut body);
+}
+
 /// An empty result means the panel is not shown and the wall is visible there.
 pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
     // One accent, for what is ours, and one signal, for what needs a decision
@@ -152,6 +176,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
     let [x0, y0, pw, ph] = at;
     let (x, r) = (x0 + 34., x0 + pw - 34.);
     match id {
+        Id::Spectrum => unreachable!("spectrum has its own audio clock"),
         Id::Clock => {
             let l = w.l;
             c.t(&*w.s.time, x - 6., y0 + 132., 138., INK, Big);
@@ -198,7 +223,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
         Id::Apps => {
             let y = y0 + ph - 34.;
             let mut ax = x + 18.;
-            for a in w.c.apps.iter().filter(|a| a.monitor == 1).take(4) {
+            for a in w.c.apps.iter().filter(|a| a.monitor == w.group.unwrap_or(1)).take(4) {
                 if ax + c.ink.width(&a.name, 24., Text) > r - 70. { break; }
                 app(c, a, w, ax, y, s);
                 ax += c.ink.width(&a.name, 24., Text) + 46.;
@@ -209,7 +234,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             if !w.l.streaming || w.c.twitch.is_empty() {
                 return;
             }
-            c.edge(at);
+            c.edge(at,w.left);
             c.t(format!("#{}", w.c.twitch), x, y0 + 54., 30., INK, Head);
             c.r(if w.l.chat_joined { "live chat" } else { "connecting" }, r - 20., y0 + 54., 24., DIM, Text);
             // Newest at the bottom, filling upward and dimming with age.
@@ -350,7 +375,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             }
             v.sort_by_key(|x| !x.2);
             let mut ax = r + 24.;
-            for a in w.c.apps.iter().filter(|a| a.monitor == 2).take(3).collect::<Vec<_>>().into_iter().rev() {
+            for a in w.c.apps.iter().filter(|a| a.monitor == w.group.unwrap_or(2)).take(3).collect::<Vec<_>>().into_iter().rev() {
                 ax -= c.ink.width(&a.name, 24., Text) + 48.;
                 app(c, a, w, ax + 24., y0 + 48., s);
             }
@@ -458,7 +483,7 @@ mod tests {
         p.meters.push(plan::Meter { name: "Sixth".into(), ..Default::default() });
         let l = State::default();
         let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
-        let mut w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0 };
+        let mut w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0, group: None, left: false };
         for (page, expected) in [(0, &["OpenCode", "5h", "7d", "30d"][..]), (1, &["Sixth"][..]), (2, &["Usage forecast"][..])] {
             w.usage_page = page;
             let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
@@ -479,7 +504,7 @@ mod tests {
         s.gpus.truncate(1);
         s.gpus[0].util = 0;
         let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
-        let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0 };
+        let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0, group: None, left: false };
         let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
         draw(Id::Git, [1860.,1230.,700.,210.], &w, &mut rec);
         assert!(rec.ops.is_empty() && rec.zones.is_empty());
