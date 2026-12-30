@@ -89,13 +89,13 @@ impl Skin {
 
 enum Wall {
     City(Box<City>),
-    Cube(Dib),
+    Cube(Box<cube::Chamber>),
 }
 impl Wall {
     fn tint(&self, d: &mut Dib, r: Px) {
         match self {
             Self::City(city) => city.tint(d,r),
-            Self::Cube(image) => image.blit(d.dc,0,0,r.w,r.h,r.x,r.y),
+            Self::Cube(image) => image.tint(d,r),
         }
     }
 }
@@ -119,8 +119,12 @@ impl Screen {
         let (w, h) = (self.rect.right - self.rect.left, self.rect.bottom - self.rect.top);
         let colors = Colors { primary: k.primary, secondary: k.secondary, warning: k.warning, house: c.house_colors.clamp(0., 1.) };
         self.wall = Some(match self.background {
-            Background::Cube => Wall::Cube(cube::render(ink,w,h,colors,
-                self.views.iter().filter(|v| v.title.is_some() && v.id!=Id::Chat).map(|v| v.place.rect))?),
+            Background::Cube => {
+                let mut chamber = cube::render(ink,w,h,colors,
+                    self.views.iter().filter(|v| v.title.is_some() && v.id!=Id::Chat).map(|v| v.place.rect))?;
+                if let Some(Wall::Cube(previous)) = &self.wall { chamber.resume(previous); }
+                Wall::Cube(Box::new(chamber))
+            }
             background => {
                 let scale = 1440. / h as f32;
                 let quiet: Vec<_> = self.views.iter().filter(|v| v.id != Id::Chat).map(|v| {
@@ -147,12 +151,15 @@ impl Screen {
             }
         }
     }
-    /// Moves the light in the wall by `dt` seconds.
-    fn animate(&mut self, dc: HDC, f: &Flow, dt: f32, amount: f32) {
-        if !matches!(self.wall, Some(Wall::City(_))) { return; }
+    fn needs_audio(&self, motion: f32) -> bool {
+        !self.covered && (self.equalizer.is_some() || (self.background == Background::Cube && motion > 0.))
+    }
+    fn animate(&mut self, dc: HDC, f: &Flow, tick: Instant, dt: f32, amount: f32, bars: &[f32]) {
         self.clip(dc);
-        if let Some(Wall::City(w)) = &mut self.wall {
-            w.animate(dc, f, dt, amount, &self.skip);
+        match &mut self.wall {
+            Some(Wall::City(city)) => city.animate(dc, f, dt, amount, &self.skip),
+            Some(Wall::Cube(cube)) if amount > 0. => cube.animate(dc, tick, dt, amount, bars),
+            _ => {}
         }
         Self::unclip(dc);
     }
@@ -166,7 +173,7 @@ impl Screen {
         self.clip_panels(dc);
         match &self.wall {
             Some(Wall::City(w)) => w.show(dc),
-            Some(Wall::Cube(d)) => d.blit(dc,0,0,d.w,d.h,0,0),
+            Some(Wall::Cube(d)) => d.show(dc),
             None => {}
         }
         Self::unclip(dc);
@@ -385,6 +392,15 @@ unsafe extern "system" fn foreground(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, 
         }
     });
 }
+unsafe extern "system" fn shown(_: HWINEVENTHOOK, _: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object == 0 && child == 0 {
+        STYLE.with_borrow(|state| {
+            if let Some((c, _)) = state {
+                skin::window(h, c, h == GetForegroundWindow());
+            }
+        });
+    }
+}
 fn style(c: Option<&Config>) {
     let had = STYLE.with_borrow_mut(|s| std::mem::replace(s, c.map(|c| (c.clone(), unsafe { GetForegroundWindow() }))).is_some());
     if c.is_some() || had {
@@ -492,19 +508,23 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool, profile: 
             sc.paint_wall(out.dc);
             if bare {
                 let idle = Flow { threads: vec![1.; 24], gpus: vec![(0., 1.); 2], ..Default::default() };
-                (0..40).for_each(|_| sc.animate(out.dc, &idle, 0.1, 0.));
+                (0..40).for_each(|_| sc.animate(out.dc, &idle, Instant::now(), 0.1, 0., &[]));
                 out.save_bmp(&dir.join(format!("block-{i}{name}.bmp"))).map_err(io_error)?;
                 continue;
             }
             let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false, usage_page: 0, group: None, left: false };
             sc.paint_panels(out.dc, &ink, &world)?;
             let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..24).map(|i| 0.1 + 0.7 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![(0.18, 0.2), (0.74, 0.77)], memory: 0.61, low_memory: false, hot: [false; 3], links: [("OpenAI", 6), ("Anthropic", 4), ("Microsoft", 3)].into() };
-            (0..90).for_each(|_| sc.animate(out.dc, &busy, 1. / 15., c.motion));
+            if sc.background != Background::Cube {
+                (0..90).for_each(|_| sc.animate(out.dc, &busy, Instant::now(), 1. / 15., c.motion, &[]));
+            }
             let demo: Vec<f32> = (0..BARS).map(|i| ((-(i as f32) / 18.).exp() * (0.65 + 0.35 * (i as f32 * 1.7).sin()) + 0.06).clamp(0., 1.)).collect();
             sc.paint_bars(out.dc, &demo, &k)?;
             out.save_bmp(&dir.join(format!("wall-{i}{name}.bmp"))).map_err(io_error)?;
             for n in 0..if streaming { 0 } else { frames } {
-                sc.animate(out.dc, &busy, 1. / 15., c.motion);
+                let envelope = (0.5 + 0.5 * (n as f32 * 0.65).sin()).powi(3);
+                let levels = demo.iter().map(|b| b*envelope).collect::<Vec<_>>();
+                sc.animate(out.dc, &busy, Instant::now(), 1. / 15., c.motion, &levels);
                 out.save_bmp(&dir.join(format!("frame-{i}-{n:03}.bmp"))).map_err(io_error)?;
             }
         }
@@ -525,6 +545,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         let _ = RegisterHotKey(None, 4, keys, b'S' as u32);
         let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+        let show_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let mut c = Config::load();
         if let Err(e) = layout::install() { cfg::report(e); }
         let mut layout = Layout::load(&c.layout).unwrap_or_else(|e| {
@@ -556,7 +577,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         let mut retry_build = false;
         let mut last_frame = Instant::now();
         let mut calm = false;
-        let mut spectrum_visible = false;
+        let mut audio_active = false;
         loop {
             let mut change = false;
             let mut switch = false;
@@ -607,9 +628,11 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
             if change {
                 picker.open(Config::color(&c.primary),None);
             }
+            let mut sync_theme = false;
             if let Some(patch) = picker.selected() {
+                let theme = patch.get("primary").is_some();
                 match c.update(patch) {
-                    Ok(()) => { c_time = None; redraw = true; }
+                    Ok(()) => { c_time = None; redraw = true; sync_theme = theme; }
                     Err(e) => cfg::report(format!("Settings change skipped ({e})")),
                 }
             }
@@ -641,8 +664,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                                 fresh = true;
                             }
                             if c.style_windows {
-                                if colors || !was.style_windows {
-                                    if let Err(e) = skin::apply(&c, &was) { cfg::report(e); }
+                                if colors || !was.style_windows || sync_theme {
+                                    if let Err(e) = skin::apply_live(&c, &was) { cfg::report(e); }
                                 }
                                 style(Some(&c));
                             } else if was.style_windows {
@@ -721,6 +744,18 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                             log(&e);
                         }
                     }
+                    if !retry_build {
+                        for i in 1..list.len() {
+                            let (prior, rest) = list.split_at_mut(i);
+                            if let Some(Wall::Cube(cube)) = &mut rest[0].wall {
+                                for other in prior {
+                                    if let Some(Wall::Cube(prev)) = &mut other.wall {
+                                        if cube.share_if_equal(prev) { break; }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     fresh = true;
                 }
                 let state = shared.lock().unwrap().clone();
@@ -745,33 +780,36 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         log(&e);
                     }
                 }
-                spectrum_visible = list.iter().any(|s| !s.covered && s.equalizer.is_some());
-                if !spectrum_visible {
-                    sound.stop();
-                } else if beat % 4 == 0 || rebuild {
-                    sound.follow();
-                }
                 if due {
                     beat += 1;
                     let mut fx = BOOL(1);
                     let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut fx as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
                     calm = !fx.as_bool();
                 }
+                let motion = if calm { 0. } else { c.motion.clamp(0., 1.) };
+                let needed = list.iter().any(|s| s.needs_audio(motion));
+                if needed && (!audio_active || (due && beat % 4 == 0)) {
+                    sound.follow();
+                } else if !needed && audio_active {
+                    sound.stop();
+                }
+                audio_active = needed;
             }
 
-            let moving = |s: &Screen| !s.covered && (s.background != Background::Cube || s.equalizer.is_some());
+            let motion = if calm { 0. } else { c.motion.clamp(0., 1.) };
+            let moving = |s: &Screen| s.needs_audio(motion) || (!s.covered && s.background != Background::Cube);
             let awake = list.iter().any(moving);
             let dt = last_frame.elapsed().as_secs_f32().min(0.2);
             last_frame = Instant::now();
             if awake {
-                if spectrum_visible { sound.poll(); }
+                if audio_active { sound.poll(); }
                 for s in list.iter_mut().filter(|s| moving(s)) {
                     let dc = GetDC(Some(s.win));
                     if dc.is_invalid() {
                         retry_frame = true;
                         continue;
                     }
-                    s.animate(dc, &f, dt, if calm { 0. } else { c.motion.clamp(0., 1.) });
+                    s.animate(dc, &f, last_frame, dt, motion, &sound.bars);
                     let r = s.paint_bars(dc, &sound.bars, &k);
                     ReleaseDC(Some(s.win), dc);
                     if let Err(e) = r {
@@ -782,7 +820,9 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 let _ = GdiFlush();
             }
             // A full-screen game on another monitor gets priority.
-            let ms: i64 = if !awake && list.iter().any(|s| !s.covered) { 100 } else if !awake { 1000 } else if list.iter().any(|s| s.game) { 120 } else { 62 };
+            let ms: i64 = if !awake && list.iter().any(|s| !s.covered) { 100 } else if !awake { 1000 } else if list.iter().any(|s| s.game) { 120 }
+                else if list.iter().any(|s| !s.covered && s.background == Background::Cube && motion > 0.) { 40 }
+                else { 62 };
             SetWaitableTimer(timer, &(-(ms * 10_000)), 0, None, None, false)?;
             if MsgWaitForMultipleObjectsEx(Some(&[quit, timer]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 {
                 break;
@@ -790,6 +830,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
         }
         style(None);
         let _ = UnhookWinEvent(hook);
+        let _ = UnhookWinEvent(show_hook);
         list.iter().for_each(|s| drop(DestroyWindow(s.win)));
         Ok(())
     }
@@ -857,6 +898,23 @@ fn main() {
         if let Err(e) = result {
             log(&e);
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    #[test]
+    fn netrunner_uses_audio_without_bars_or_duplicate_telemetry() {
+        let layout = Layout::builtin("netrunner").unwrap();
+        let mut displays = screens(true, &layout);
+        assert_eq!(displays.iter().flat_map(|d| &d.views).filter(|v| v.id == Id::Machine).count(), 1);
+        for screen in &mut displays {
+            assert!(screen.equalizer.is_none() && screen.needs_audio(1.));
+            assert!(!screen.needs_audio(0.));
+            screen.covered = true;
+            assert!(!screen.needs_audio(1.));
         }
     }
 }

@@ -26,7 +26,9 @@ Add `-Style` to theme Windows too. To build from source, clone the repo and run 
 
 ## Choose a desktop
 
-Click the gear by Usage or the launchers, then choose **Classic** or **Netrunner**. Press **Ctrl+Alt+Shift+L** to cycle through valid layouts, including your own. The selection survives sign-in. Classic is the default. Netrunner projects a translucent cube in a perspective grid, with live readings on glass panels. It draws the room once per rebuild.
+Click the gear by Usage or the launchers, then choose **Classic** or **Netrunner**. Press **Ctrl+Alt+Shift+L** to cycle through valid layouts, including your own. The selection survives sign-in. Classic is the default. Netrunner projects a translucent cube in a perspective grid, with live readings on glass panels. The room stays cached while four layers rotate independently above a slowly turning base. Bass pulses the base and core. Mids and highs change the glass motion and ring highlights. It listens to speaker output only. Set `motion` to 0 or turn off Windows animation effects to freeze it. Classic keeps its spectrum bars.
+
+Netrunner puts Telemetry on the second display, which is also the single-monitor view. Existing layout files are preserved on upgrades. To refresh an older copy, back it up, remove `~/.acidrain/layouts/netrunner.json` and restart acidrain.
 
 ### Make a layout
 
@@ -133,7 +135,7 @@ Any subscription, API or local model can be a meter. Put a JSON file in `~/.acid
 |---|---|
 | Click a gear or press Ctrl+Alt+Shift+S | Choose a layout, open the layouts folder or change the theme color |
 | Ctrl+Alt+Shift+L | Cycle through layouts |
-| Ctrl+Alt+Shift+C | Choose a primary color in the Windows picker. OK saves it and generates its complement. Cancel keeps the current palette |
+| Ctrl+Alt+Shift+C | Choose the desktop and Windows theme color. OK generates the complementary accent and enables system styling. Cancel keeps the current palette |
 | Click the Usage heading | Cycle through usage and forecast pages |
 | Ctrl+Alt+Shift+A | Put your apps in their places. Again to put them back |
 | Click an app name | Open it |
@@ -166,7 +168,9 @@ Readings stay on your PC. It connects to GitHub through your own `gh`, to Twitch
 
 ## Theming
 
-`--style` uses documented Windows settings and window attributes. Nothing is patched or injected. Before making persistent changes, acidrain saves a recovery record at `~/.acidrain/undo.json`. Undo restores only values still owned by the theme and keeps later customizations. Terminal and VS Code files must be valid JSON without comments. If recovery fails, check `acidrain.log`, fix the reported problem, then retry `--undo`. Keep the recovery file until this succeeds.
+Choosing **Theme color (desktop + Windows)** from the gear applies the palette to the current Windows user, including dark mode, Start, taskbar, title bars and borders. It also updates the supported Terminal, VS Code and OBS theme settings. Programs that draw their own controls may ignore Windows colors or need a reload. Changing layouts alone leaves system styling unchanged.
+
+`--style` applies the current palette. Use `--undo` to turn off styling and restore saved settings. Choosing a new theme color enables styling again. Nothing is patched or injected. Before making persistent changes, acidrain saves a recovery record at `~/.acidrain/undo.json`. Undo restores only values still owned by the theme and keeps later customizations. Terminal and VS Code files must be valid JSON without comments. If recovery fails, check `acidrain.log`, fix the reported problem, then retry `--undo`. Keep the recovery file until this succeeds.
 
 ## Limits
 

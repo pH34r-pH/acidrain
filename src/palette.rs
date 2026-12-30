@@ -40,6 +40,14 @@ fn complement(rgb: u32) -> u32 {
     channels.iter().fold(0, |out, v| (out << 8) | (hi + lo - v))
 }
 
+fn theme_patch(rgb: u32) -> serde_json::Value {
+    serde_json::json!({
+        "primary":format!("#{rgb:06x}"),
+        "secondary":format!("#{:06x}", complement(rgb)),
+        "style_windows":true
+    })
+}
+
 impl Picker {
     pub fn busy(&self) -> bool {
         self.0.is_some()
@@ -76,10 +84,7 @@ impl Picker {
             if !unsafe { ChooseColorW(&mut dialog) }.as_bool() {
                 return None;
             }
-            let rgb = swap(dialog.rgbResult.0);
-            Some(
-                serde_json::json!({"primary":format!("#{rgb:06x}"), "secondary":format!("#{:06x}", complement(rgb))}),
-            )
+            Some(theme_patch(swap(dialog.rgbResult.0)))
         }));
     }
 
@@ -107,7 +112,7 @@ fn settings(active: &str) -> windows::core::Result<Choice> {
         GetCursorPos(&mut at)?;
         let menu = CreatePopupMenu()?;
         let result = (|| {
-            AppendMenuW(menu, MF_STRING, 1, w!("Theme color..."))?;
+            AppendMenuW(menu, MF_STRING, 1, w!("Theme color (desktop + Windows)..."))?;
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
             for (i, name) in layouts.iter().enumerate() {
                 let valid = crate::layout::Layout::load(name).is_ok();
@@ -172,6 +177,11 @@ fn settings(active: &str) -> windows::core::Result<Choice> {
 
 #[test]
 fn complementary_colors_and_windows_byte_order() {
+    let patch = theme_patch(0xff0000);
+    assert_eq!(
+        patch,
+        serde_json::json!({"primary":"#ff0000","secondary":"#00ffff","style_windows":true})
+    );
     assert_eq!(swap(0xff123456), 0x563412);
     assert_eq!(complement(0xff0000), 0x00ffff);
     assert_eq!(complement(complement(0x387ab0)), 0x387ab0);
