@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const DWM: &str = "Software\\Microsoft\\Windows\\DWM";
 const ACCENT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
 const PERSONAL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-const VALUES: [(&str, &str); 7] = [
+const LEGACY_VALUES: [(&str, &str); 7] = [
     (DWM, "AccentColor"),
     (DWM, "ColorizationColor"),
     (DWM, "ColorizationAfterglow"),
@@ -23,6 +23,17 @@ const VALUES: [(&str, &str); 7] = [
     (ACCENT, "AccentPalette"),
     (PERSONAL, "ColorPrevalence"),
 ];
+
+// The original journal keyed entries by value name. DWM and Personalize
+// both use ColorPrevalence, so give the new DWM entry its own journal key.
+fn registry_keys() -> impl Iterator<Item=(&'static str,&'static str,&'static str)> {
+    LEGACY_VALUES.into_iter().map(|(path,name)|(path,name,name)).chain([
+        (DWM,"ColorPrevalence","DwmColorPrevalence"),
+        (DWM,"AccentColorInactive","AccentColorInactive"),
+        (PERSONAL,"SystemUsesLightTheme","SystemUsesLightTheme"),
+        (PERSONAL,"AppsUseLightTheme","AppsUseLightTheme"),
+    ])
+}
 
 fn get(key: &str, name: &str) -> io::Result<Option<(u32, Vec<u8>)>> {
     let (k, n) = (HSTRING::from(key), HSTRING::from(name));
@@ -39,7 +50,14 @@ fn set(key: &str, name: &str, kind: u32, d: &[u8]) -> io::Result<()> {
 }
 fn announce() {
     unsafe {
-        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 500, None);
+        for section in [w!("ImmersiveColorSet"), w!("WindowsThemeElement")] {
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(section.as_ptr() as isize), SMTO_ABORTIFHUNG, 250, None);
+        }
+        if let Ok(Some((_,bytes))) = get(DWM, "ColorizationColor") {
+            if let Ok(data) = <[u8;4]>::try_from(bytes) {
+                let _ = SendNotifyMessageW(HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, WPARAM(u32::from_le_bytes(data) as usize), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -149,18 +167,18 @@ fn invalid(message: &str) -> io::Error {
 
 fn registry_values() -> io::Result<Fields> {
     let mut fields = Fields::new();
-    for (key, name) in VALUES {
+    for (key, name, id) in registry_keys() {
         if let Some(value) = get(key, name)? {
-            fields.insert(name.into(), json!(value));
+            fields.insert(id.into(), json!(value));
         }
     }
     Ok(fields)
 }
 
 fn write_registry(old: &Fields, updated: &Fields) -> io::Result<()> {
-    for (key, name) in VALUES {
-        if old.get(name) == updated.get(name) { continue; }
-        if let Some(v) = updated.get(name) {
+    for (key, name, id) in registry_keys() {
+        if old.get(id) == updated.get(id) { continue; }
+        if let Some(v) = updated.get(id) {
             let (kind, bytes): (u32, Vec<u8>) = serde_json::from_value(v.clone())?;
             set(key, name, kind, &bytes)?;
         } else {
@@ -170,7 +188,6 @@ fn write_registry(old: &Fields, updated: &Fields) -> io::Result<()> {
             }
         }
     }
-    announce();
     Ok(())
 }
 
@@ -226,14 +243,14 @@ fn obs_fields(bytes: Option<&[u8]>) -> Fields {
 fn legacy(u: Value, palette: &Palette, backup: &std::path::Path) -> io::Result<Recovery> {
     let mut rec = Recovery::default();
     let entries = u["registry"].as_array().ok_or_else(|| invalid("Invalid recovery record"))?;
-    for (k,n) in VALUES {
+    for (k,n) in LEGACY_VALUES {
         let entry = entries.iter().find(|r| r["key"] == k && r["name"] == n && r.get("was").is_some())
             .ok_or_else(|| invalid("Incomplete registry backup"))?;
         if !entry["was"].is_null() {
             rec.registry.before.insert(n.into(), entry["was"].clone());
         }
     }
-    rec.registry.applied = palette.registry.clone();
+    rec.registry.applied = LEGACY_VALUES.iter().map(|(_,name)| (name.to_string(),palette.registry[*name].clone())).collect();
     if let Some(t) = std::fs::read(backup).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
         rec.terminal.before = terminal_fields(&t);
     } else {
@@ -268,6 +285,10 @@ fn palette(c: &Config) -> Palette {
         ("ColorizationAfterglow", json!([4,argb])), ("AccentColorMenu", json!([4,abgr(p)])),
         ("StartColorMenu", json!([4,abgr(ramp[5])])), ("AccentPalette", json!([3,pal])),
         ("ColorPrevalence", json!([4,1u32.to_le_bytes()])),
+        ("DwmColorPrevalence", json!([4,1u32.to_le_bytes()])),
+        ("AccentColorInactive", json!([4,abgr(shade(0.28))])),
+        ("SystemUsesLightTheme", json!([4,0u32.to_le_bytes()])),
+        ("AppsUseLightTheme", json!([4,0u32.to_le_bytes()])),
     ].into_iter().map(|(k,v)| (k.to_string(),v)).collect();
     let ink = "#EEF0F4";
     let lift = |c: [f32; 3]| hex(mix(c, [1.; 3], 0.35));
@@ -387,14 +408,18 @@ impl Recovery {
 }
 
 pub fn apply(c: &Config, old: &Config) -> io::Result<()> {
-    change(Some(palette(c)), old)
+    change(Some(palette(c)), old, false)
 }
 
 pub fn undo(c: &Config) -> io::Result<()> {
-    change(None, c)
+    change(None, c, false)
 }
 
-fn change(target: Option<Palette>, prior: &Config) -> io::Result<()> {
+pub fn apply_live(c: &Config, old: &Config) -> io::Result<()> {
+    change(Some(palette(c)), old, true)
+}
+
+fn change(target: Option<Palette>, prior: &Config, live: bool) -> io::Result<()> {
     let path = undo_file();
     let raw = cfg::read_optional(&path)?;
     let mut rec = match &raw {
@@ -418,6 +443,13 @@ fn change(target: Option<Palette>, prior: &Config) -> io::Result<()> {
     // If a later write fails, the next undo can resume from this record.
     let pending = rec.save(&path, raw.as_deref())?;
     write_registry(&current, &updated)?;
+    // Never make the animation loop wait for a slow app to acknowledge a
+    // system broadcast. Standalone --style and --undo finish before exiting.
+    if live {
+        std::thread::spawn(announce);
+    } else {
+        announce();
+    }
     for edit in [term, code, obs].into_iter().flatten() {
         edit.commit()?;
     }
@@ -573,7 +605,7 @@ mod tests {
     #[test]
     fn migrates_v04_without_owning_later_editor_changes() {
         let dir = sandbox("legacy");
-        let registry: Vec<_> = VALUES.iter().map(|(k,n)| json!({"key":k, "name":n, "was":null})).collect();
+        let registry: Vec<_> = LEGACY_VALUES.iter().map(|(k,n)| json!({"key":k, "name":n, "was":null})).collect();
         let old = json!({"registry":registry, "vscode_existed":true, "vscode_colors":{"editor.background":"old"},
             "terminal":{"theme":"light","defaults":{"opacity":80}}});
         let colors = palette(&Config::default());
@@ -584,8 +616,35 @@ mod tests {
         let restored = rec.vscode.plan(&now, None);
         assert_eq!(Value::Object(restored),json!({"editor.background":"old","editorCursor.foreground":"edited","custom":42}));
         assert_eq!(rec.terminal.plan(&colors.terminal, None)["opacity"],80);
-        assert!(rec.registry.plan(&colors.registry,None).is_empty());
+        // A legacy undo must not delete values it never managed.
+        let mut current = colors.registry.clone();
+        current.insert("DwmColorPrevalence".into(),json!([4,[0,0,0,0]]));
+        let original = rec.registry.plan(&current,None);
+        assert_eq!(original.len(),4);
+        assert_eq!(original["DwmColorPrevalence"],json!([4,[0,0,0,0]]));
+        let themed = rec.registry.plan(&current,Some(&colors.registry));
+        assert_eq!(themed["DwmColorPrevalence"],json!([4,[1,0,0,0]]));
+        assert_eq!(rec.registry.plan(&themed,None),original);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_theme_keys_round_trip_without_aliasing_or_clobbering_edits() {
+        let original = json!({"ColorPrevalence":[4,[1,0,0,0]],"DwmColorPrevalence":[4,[0,0,0,0]],"AppsUseLightTheme":[4,[1,0,0,0]]});
+        let mut changes = Changes::default();
+        let cfg = Config { primary:"#123456".into(), ..Config::default() };
+        let values = palette(&cfg).registry;
+        assert_eq!(values.len(),registry_keys().count());
+        for (_,_,id) in registry_keys() {assert!(values.contains_key(id));}
+        assert_eq!(values["AccentColor"],json!([4,[0x12,0x34,0x56,0xff]]));
+        assert_eq!(values["ColorizationColor"],json!([4,[0x56,0x34,0x12,0xc4]]));
+        let mut applied = changes.plan(original.as_object().unwrap(),Some(&values));
+        assert_eq!(applied["AppsUseLightTheme"],json!([4,[0,0,0,0]]));
+        applied.insert("AccentColor".into(),json!([4,[1,2,3,255]]));
+        let second = changes.plan(&applied,Some(&palette(&Config::default()).registry));
+        let mut expected = original;
+        expected["AccentColor"]=json!([4,[1,2,3,255]]);
+        assert_eq!(Value::Object(changes.plan(&second,None)),expected);
     }
 
     #[test]
