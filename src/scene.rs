@@ -305,20 +305,25 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
                 // A limit read long ago says so, right beside the number
                 let old = w.now - m.at;
                 let period = usage_panel::period;
-                let reset = if old > 1800. { format!("{} old", plan::span(old / 3600.)) }
-                    else { a.reset_note.replace("extra reset ", "extra ").replace(" days", "d").replace(" min", "m") };
-                let note = c.fit(&format!("{} {reset}", period(win)), 202., 19., Rail);
-                c.t(note, x, y + 52., 19., if old > 1800. { warn } else { DIM }, Rail);
-                if let Some(v) = m.windows.iter().filter(|v| v.resets_at > w.now && v.name != win.name).max_by(|a, b| a.used.total_cmp(&b.used)) {
-                    let bad = plan::advice(m, v, w.c, w.now, w.off).is_some_and(|a| a.warn);
-                    c.t(format!("{} · {:.0}%", period(v), v.used), x, y + 73., 18., if bad { warn } else { DIM }, Rail);
+                let stale = old > 1800.;
+                usage_panel::reset(c, a.reset_at, w.now, x, y + 50., 196., if stale { DIM } else { INK });
+                let mut note = period(win);
+                if a.reset_at < win.resets_at { note.push_str(" extra"); }
+                let mut note_color = DIM;
+                if stale {
+                    note.push_str(&format!(" \u{b7} {} old", plan::span(old / 3600.)));
+                    note_color = warn;
+                } else if let Some(v) = m.windows.iter().filter(|v| v.resets_at > w.now && v.name != win.name).max_by(|a, b| a.used.total_cmp(&b.used)) {
+                    note.push_str(&format!("   /   {} \u{b7} {:.0}%", period(v), v.used));
+                    if plan::advice(m, v, w.c, w.now, w.off).is_some_and(|a| a.warn) { note_color = warn; }
                 }
+                c.t(c.fit(&note, 198., 16., Text), x, y + 69., 16., note_color, Text);
                 c.r("%", x + 340., y + 62., 30., DIM, Big);
                 c.r(format!("{:.0}", win.used), x + 312., y + 62., 64., if a.warn { warn } else { INK }, Big);
                 // Use since the reset, then where this pace lands
                 let (gx, full) = (x + 368., 152.);
                 let from = win.resets_at - win.hours * 3600.;
-                let to = w.c.announced(&m.id, w.now).unwrap_or(win.resets_at).min(win.resets_at);
+                let to = a.reset_at;
                 let px = |t: f64| gx + full * ((t - from) / (to - from).max(1.)).clamp(0., 1.) as f32;
                 let py = |u: f64| y + 66. - 54. * (u / 100.) as f32;
                 let mut line: Vec<(f32, f32)> = std::iter::once((gx, py(0.))).chain(win.seen.iter().filter(|s| s.0 >= from).map(|s| (px(s.0), py(s.1)))).collect();

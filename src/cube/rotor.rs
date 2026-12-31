@@ -171,6 +171,19 @@ impl Rotor {
     }
 }
 
+// Positive camera-space Z recedes. Keep depth in each cube's own units
+// so the inner shells get the same perspective cue as the outer one.
+#[derive(Clone, Copy)]
+struct Vertex {
+    point: Point,
+    depth: f32,
+}
+
+fn visibility(depth: f32) -> f32 {
+    let t = ((depth + 0.45) / 1.65).clamp(0., 1.);
+    1. - 0.78 * t * t * (3. - 2. * t)
+}
+
 struct Layer {
     yaw: Point,
     pitch: Point,
@@ -188,12 +201,16 @@ impl Layer {
             alpha,
         }
     }
-    fn project(&self, [x, y, z]: [f32; 3]) -> Point {
+    fn project(&self, [x, y, z]: [f32; 3]) -> Vertex {
         let (sy, cy) = self.yaw;
         let (sp, cp) = self.pitch;
         let (u, v) = (cy * x - sy * z, sy * x + cy * z);
-        let k = 166. * self.size / (1. + (cp * v + sp * y) * 0.115 * self.size);
-        (k * u, k * (cp * y - sp * v))
+        let depth = cp * v + sp * y;
+        let k = 166. * self.size / (1. + depth * 0.115 * self.size);
+        Vertex {
+            point: (k * u, k * (cp * y - sp * v)),
+            depth,
+        }
     }
     fn paint(&self, c: &mut Canvas, index: usize, front: bool, hot: u32, high: f32) {
         for axis in 0..3 {
@@ -204,11 +221,13 @@ impl Layer {
                     self.project(xyz)
                 };
                 let [a, b, d, e] = [p(-1., -1.), p(1., -1.), p(1., 1.), p(-1., 1.)];
-                if (((b.0 - a.0) * (e.1 - a.1) - (b.1 - a.1) * (e.0 - a.0)) * side < 0.) != front {
+                let (ax, ay) = a.point;
+                let winding =
+                    (b.point.0 - ax) * (e.point.1 - ay) - (b.point.1 - ay) * (e.point.0 - ax);
+                if (winding * side < 0.) != front {
                     continue;
                 }
                 c.quad([a, b, d, e], self.color, self.alpha);
-                let opacity = if front { 1. } else { 0.54 };
                 if index == 0 {
                     for u in -4..4 {
                         for v in -4..4 {
@@ -230,26 +249,32 @@ impl Layer {
                                     p(x, y + 0.25),
                                 ],
                                 color,
-                                alpha * opacity,
+                                alpha,
                             );
                         }
                     }
                     for j in 1..8 {
                         let t = j as f32 * 0.25 - 1.;
-                        c.line(p(t, -1.), p(t, 1.), self.color, 0.31 * opacity, 1.);
-                        c.line(p(-1., t), p(1., t), self.color, 0.31 * opacity, 1.);
+                        c.edge(p(t, -1.), p(t, 1.), self.color, 0.31, 1.);
+                        c.edge(p(-1., t), p(1., t), self.color, 0.31, 1.);
                     }
                 }
                 // Each of the twelve edges belongs to exactly one face here.
                 for (a, b) in [(a, e), (b, d)] {
                     if index == 0 {
-                        c.line(a, b, self.color, 0.052, 16.);
-                        c.line(a, b, self.color, 0.16 + 0.12 * high, 6.);
+                        c.edge(a, b, self.color, 0.052, 16.);
+                        c.edge(a, b, self.color, 0.16 + 0.12 * high, 6.);
                     }
-                    c.line(a, b, self.color, opacity, if index == 0 { 2. } else { 1.5 });
+                    c.edge(a, b, self.color, 1., if index == 0 { 2. } else { 1.5 });
                     for (x, y) in [(a, b), (b, a)] {
-                        let end = (x.0 + (y.0 - x.0) * 0.12, x.1 + (y.1 - x.1) * 0.12);
-                        c.line(x, end, 0xffdcfbff, opacity, 3.);
+                        let end = Vertex {
+                            point: (
+                                x.point.0 + (y.point.0 - x.point.0) * 0.12,
+                                x.point.1 + (y.point.1 - x.point.1) * 0.12,
+                            ),
+                            depth: x.depth + (y.depth - x.depth) * 0.12,
+                        };
+                        c.edge(x, end, 0xffdcfbff, 1., 3.);
                     }
                 }
             }
@@ -276,8 +301,20 @@ impl Canvas<'_> {
     fn map(&self, p: Point) -> Point {
         ((p.0 + 368.) * self.scale, (p.1 + 340.) * self.scale)
     }
-    // Step along the major axis. Fractional coverage keeps slow rotation smooth.
     fn line(&mut self, a: Point, b: Point, color: u32, opacity: f32, width: f32) {
+        self.stroke(a, b, color, [opacity; 2], width);
+    }
+    fn edge(&mut self, a: Vertex, b: Vertex, color: u32, opacity: f32, width: f32) {
+        self.stroke(
+            a.point,
+            b.point,
+            color,
+            [opacity * visibility(a.depth), opacity * visibility(b.depth)],
+            width,
+        );
+    }
+    // Interpolate endpoint brightness along the projected edge, including glow.
+    fn stroke(&mut self, a: Point, b: Point, color: u32, mut opacity: [f32; 2], width: f32) {
         let ((mut x, mut y), (mut u, mut v)) = (self.map(a), self.map(b));
         let steep = (v - y).abs() > (u - x).abs();
         if steep {
@@ -287,6 +324,7 @@ impl Canvas<'_> {
         if u < x {
             std::mem::swap(&mut x, &mut u);
             std::mem::swap(&mut y, &mut v);
+            opacity.swap(0, 1);
         }
         if u - x < 0.001 {
             return;
@@ -298,9 +336,11 @@ impl Canvas<'_> {
         } else {
             (1, self.stride)
         };
-        let alpha = opacity * 255.;
+        let alpha_step = (opacity[1] - opacity[0]) * 255. / (u - x);
         for i in x.round() as usize..u.round() as usize {
-            let center = y + (i as f32 + 0.5 - x) * slope;
+            let distance = i as f32 + 0.5 - x;
+            let center = y + distance * slope;
+            let alpha = (opacity[0] * 255. + distance * alpha_step).clamp(0., 255.);
             let (lo, hi) = (center - half, center + half);
             for j in lo as usize..hi.ceil() as usize {
                 let coverage = hi.min(j as f32 + 1.) - lo.max(j as f32);
@@ -310,8 +350,10 @@ impl Canvas<'_> {
             }
         }
     }
-    fn quad(&mut self, points: [Point; 4], color: u32, opacity: f32) {
-        let points = points.map(|p| self.map(p));
+    fn quad(&mut self, vertices: [Vertex; 4], color: u32, opacity: f32) {
+        let depth = (vertices[0].depth + vertices[2].depth) * 0.5;
+        let opacity = opacity * visibility(depth);
+        let points = vertices.map(|p| self.map(p.point));
         let top = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
         let bottom = points.iter().map(|p| p.1).fold(0., f32::max);
         let alpha = (opacity * 256.) as u32;
@@ -344,6 +386,26 @@ mod tests {
         let mut px = vec![0; 736 * 824];
         r.paint(&mut px, 736);
         px
+    }
+    #[test]
+    fn rotating_edges_fade_at_the_far_end_in_both_directions() {
+        let layer = Layer::new(0., 0., 1., 0, 1.);
+        let near = layer.project([1., 0., -1.]);
+        let far = layer.project([1., 0., 1.]);
+        assert!(visibility(near.depth) > 3. * visibility(far.depth));
+        let rotated = Layer::new(std::f32::consts::PI, 0., 0.17, 0, 1.);
+        assert!(visibility(rotated.project([1., 0., -1.]).depth) < 0.35);
+        for (a, b) in [(near, far), (far, near)] {
+            let mut px = vec![0; 736 * 824];
+            let mut c = Canvas {
+                px: &mut px,
+                stride: 736,
+                scale: 1.,
+            };
+            c.edge(a, b, 0xffffff, 1., 2.);
+            let sample = |x: usize| px[340 * 736 + 368 + x] & 255;
+            assert!(sample(183) > sample(167) && sample(167) > sample(151));
+        }
     }
     #[test]
     fn silent_motion_has_four_rates_and_a_slower_base() {
