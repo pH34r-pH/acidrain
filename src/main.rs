@@ -13,6 +13,7 @@ mod gfx;
 mod hist;
 mod energy;
 mod rates;
+mod radeon;
 mod hardware;
 mod live;
 mod plan;
@@ -449,7 +450,8 @@ fn readings(s: &Stats) -> [f32; hist::N] {
     let g = |i: usize| s.gpus.get(i).map_or((-1., -1.), |g| (if g.unavailable { -1. } else { g.util as f32 }, temp(g.temp as f32)));
     let watts = |i: usize| if i < 2 + s.gpus.len() { s.energy.watts[i] as f32 } else { -1. };
     [s.cpu, 100. * (1. - s.mem_free / s.mem_total.max(1.)), g(0).0, g(1).0, s.rx + s.tx, s.disk_read + s.disk_write, s.faults, temp(s.cpu_temp), g(0).1, g(1).1,
-        watts(0), watts(1), watts(2), watts(3)]
+        watts(0), watts(1), watts(2), watts(3),
+        s.radeon.and_then(|r| r.util).map_or(-1., |u| u as f32), s.radeon.and_then(|r| r.temp).unwrap_or(-1.)]
 }
 fn flow(h: &Hist, s: &Stats) -> Flow {
     let share = |a: f32, b: f32| if a + b > 0. { a / (a + b) } else { 0.5 };

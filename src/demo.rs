@@ -95,6 +95,7 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
                 34. + day * 51. * n(0.06) + game * 47., 8.,
                 10. + 21. * n(0.05) + game * 132.,
                 if i > 1200 { 130. + 42. * n(0.05) } else { 9. },
+                2. + 14. * n(0.08), 44. + 6. * day,
             ],
         );
     }
@@ -108,6 +109,7 @@ pub fn world() -> (Config, Plan, Hist, Stats) {
     s.mem_total = 31.8;
     s.mem_free = 12.4;
     s.gpus = vec![gpu(4, 41, 28, 1.6), gpu(74, 63, 170, 9.2)];
+    s.radeon = Some(crate::radeon::Sample { util: Some(8), temp: Some(46.), shared_bytes: Some(64 << 20) });
     s.rx = 1.9e6;
     s.tx = 2.1e5;
     s.disk_read = 2.2e7;

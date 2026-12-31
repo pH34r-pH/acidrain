@@ -369,6 +369,9 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             for (i, g) in w.s.gpus.iter().enumerate().filter(|g| g.1.temp > 82) {
                 v.push(("Heat", format!("GPU {i} at {}\u{b0}C", g.temp), true));
             }
+            if let Some(t) = w.s.radeon.and_then(|r| r.temp).filter(|t| *t > 82.) {
+                v.push(("Heat", format!("Radeon at {t:.0}\u{b0}C"), true));
+            }
             if w.s.cpu_temp > 85. {
                 v.push(("Heat", format!("CPU at {:.0}\u{b0}C", w.s.cpu_temp), true));
             }
@@ -466,7 +469,7 @@ mod tests {
         let mut rec = Rec { ink: &ink, ops: vec![], zones: vec![] };
         draw(Id::Machine, [0.,0.,440.,700.], &w, &mut rec);
         assert_eq!(rec.ops.iter().filter(|op| matches!(op, Op::Line{pts,..} if pts.len()==96)).count(), 4);
-        for label in ["PC  /  SINCE BOOT", "OTHER", "1320 rpm", "--\u{b0}C", "170 W", "~$1.24"] {
+        for label in ["PC  /  SINCE BOOT", "OTHER", "1320 rpm", "--\u{b0}C", "170 W", "~$1.24", "GPU2", "Radeon", "64 MiB shared", "8%"] {
             assert!(rec.ops.iter().any(|op| matches!(op, Op::Text{s,..} if s==label)), "{label}");
         }
     }
@@ -476,6 +479,7 @@ mod tests {
         let p = Plan::default();
         let l = State::default();
         s.gpus.truncate(1);
+        s.radeon = None;
         s.gpus[0].util = 0;
         let ink = Ink::new(std::path::Path::new("fonts"), &c.text_font, &c.display_font).unwrap();
         let w = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: crate::cfg::now(), off: 0, armed: false, statistics: false, usage_page: 0, group: None, left: false };

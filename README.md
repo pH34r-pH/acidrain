@@ -90,7 +90,8 @@ To paint your own, use `acidrain --shot DIR --bare --pair` to create two full-si
 - **Usage forecast** shows percent used, history and projected pace. The window expected to run out first gets the large number. Otherwise the longest window leads. The planner warns if your allowance may run out early. When you list an extra reset it estimates how much would go unused.
 - **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed. This panel appears after the first successful sync. If GitHub is unavailable, the other meters continue updating.
-- **Services.** The left Netrunner display shows up to 18 services per page. Click the summary to cycle pages. The list follows the services array in your settings.\n- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block glides to each new reading over half a second. Numbers update immediately. Set `motion` to 0 or disable Windows animation effects for instant movement. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
+- **Services.** The left Netrunner display shows up to 18 services per page. Click the summary to cycle pages. The list follows the services array in your settings.
+- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block glides to each new reading over half a second. Numbers update immediately. Set `motion` to 0 or disable Windows animation effects for instant movement. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
 - **Act on.** Only things that need you.
 - **Stream.** Click once to arm Start or End, then click again within four seconds to confirm. A change in OBS status cancels confirmation. Twitch chat follows the channel in your settings while live.
 
@@ -103,7 +104,8 @@ Panels fill in from what you have. Nothing here needs an API key.
 | Usage windows and savings | [T3 Code](https://t3.codes) with `t3 usage limits` and your configured sources |
 | Tokens and $/day | `t3 usage tokens` for the last 28 UTC days |
 | GitHub | [`gh`](https://cli.github.com), signed in |
-| GPU temperature, fan speed and board power | NVIDIA NVML and a card supporting the corresponding query |
+| NVIDIA GPU utilization, temperature, fan speed and board power | NVIDIA NVML and a card supporting the corresponding query |
+| Integrated Radeon utilization, temperature and shared memory | Windows DXCore and a driver supporting the corresponding query |
 | CPU package temperature and power | Optional AMD Ryzen Master SDK helper below |
 | Liquid temperature and pump speed | NZXT Kraken 2023 (USB 1e71:300e), queried directly |
 | Stream | OBS with its WebSocket server on, and `twitch` set |
@@ -111,6 +113,8 @@ Panels fill in from what you have. Nothing here needs an API key.
 ### Hardware and energy
 
 In either layout, the machine panel overlays power in amber on 24 hours of utilization. Each line uses the watt range in the legend, with the same 15-minute buckets as the filled utilization graph. A tilde marks estimated live watts. Missing temperatures show dashes and never trigger heat alerts. GPU fan speed is a percentage. The Kraken reader sends only a status request and leaves fan, pump and screen settings alone. It skips queued USB notifications and retries a missed reply for up to ten seconds before showing dashes.
+
+**Integrated Radeon graphics** appear after the NVIDIA rows in both layouts. With two NVIDIA cards, look for GPU2 Radeon. AcidRain numbers these rows independently of Task Manager. Utilization tracks the busiest engine between samples. A dash means no measurement yet, while 0% means idle. Shared memory shows resident system RAM. The Radeon temperature comes from the graphics adapter and is separate from the CPU reading. No elevated helper is needed for the Radeon. AcidRain leaves out a separate fan and wattage line because the integrated GPU shares cooling and package power with the CPU.
 
 **Optional Ryzen access**. With the AMD Ryzen Master SDK CLI and driver installed, run the normal installer with -Ryzen from a non-elevated shell. Accept the single Windows administrator prompt for the reader. The desktop stays at standard privileges. The reader is a separate windowless Rust program under Program Files. It starts with the signed-in user, polls AMD only while the desktop is running and publishes reader status, a timestamp, package temperature and PPT to HKCU\Software\AcidRain. The reader waits for the Ryzen Master driver to be running before invoking the SDK. If the power table is unavailable, the reader queries CPU temperature separately. The last good reading expires after 15 seconds even during retries. Run the Status command below to check the reader and sample freshness. Without it CPU watts follow the utilization model and CPU temperature stays blank.
 
@@ -122,9 +126,9 @@ For a desktop already configured to start at sign-in, use these commands from th
 .\tools\Manage-Ryzen.ps1 -Action Remove
 ~~~
 
-**Since boot** estimates energy and cost for the PC tower. The daily figure projects the current draw over 24 hours. CPU, RAM and the first two GPUs are itemized. Other includes the motherboard, storage, cooling, additional GPUs, PSU losses and sleep. The PC estimate excludes displays and does not add separate taxes or household base charges. Click the panel to see how many hours were inferred and which sensors are present.
+**Since boot** estimates energy and cost for the PC tower. The daily figure projects the current draw over 24 hours. CPU, RAM and the first two NVIDIA GPUs are itemized. Other includes the motherboard, storage, cooling, additional NVIDIA GPUs, PSU losses and sleep. The PC estimate excludes displays and does not add separate taxes or household base charges. Click the panel to see how many hours were inferred and which sensors are present.
 
-The counter checkpoints kWh in ~/.acidrain/energy.json every minute and on clean exit. The Windows boot identifier resets it on reboot. Awake time and sleep are tracked separately. The first run and long gaps use mean watts from available history in that portion of the boot (up to 24 hours), or idle estimates if empty. Older utilization records are converted with the linear idle-to-full model. Old Radeon readings are discarded during the migration from history.bin to history-v2.bin. Historical overlays can include modeled values even when live watts are measured.
+The counter checkpoints kWh in ~/.acidrain/energy.json every minute and on clean exit. The Windows boot identifier resets it on reboot. Awake time and sleep are tracked separately. The first run and long gaps use mean watts from available history in that portion of the boot (up to 24 hours), or idle estimates if empty. Older utilization records are converted with the linear idle-to-full model. AcidRain imports earlier history into history-v3.bin, preserving the existing charts and leaving gaps before integrated GPU sampling began. The original history.bin format used Radeon temperature as a CPU proxy, so the importer discards those CPU readings. Historical overlays can include modeled values even when live watts are measured.
 
 **Local pricing**. On startup, acidrain asks Windows for an already-permitted location and matches it against bundled US ZIP areas and [2025 utility data](rates/NOTICE.md) locally. No coordinates go to an external geocoder or into the cache. Location and ZIP boundaries are approximate. The statistics view includes the ZIP. When OBS reports a live stream both the ZIP and utility name are hidden. Click the amber utility line to cycle between possible providers. The choice is saved in power.utility. When there is no match, kWh still accumulates and costs show dashes.
 

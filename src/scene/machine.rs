@@ -1,5 +1,13 @@
 use super::*;
 const POWER: u32 = 0xFFFFC46F;
+fn shared_memory(bytes: u64) -> String {
+    match bytes {
+        0..=1_048_575 => format!("{} KiB shared", bytes / 1024),
+        1_048_576..=1_073_741_823 => format!("{} MiB shared", bytes >> 20),
+        _ => format!("{:.1} GiB shared", bytes as f64 / 1_073_741_824.),
+    }
+}
+
 pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
     let [x0, y0, pw, _] = at;
     let (x, r) = (x0 + 34., x0 + pw - 34.);
@@ -17,7 +25,8 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
         }
     };
     let pct = |v: f32| format!("{v:.0}%");
-    let rows: [(&str, usize, f32, String, String, bool); 6] = [
+    let integrated = w.s.radeon.unwrap_or_default();
+    let rows = [
         (
             "CPU",
             hist::CPU,
@@ -51,6 +60,16 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
             g1.temp > 82,
         ),
         (
+            ["GPU0", "GPU1", "GPU2"][w.s.gpus.len().min(2)],
+            hist::IGPU,
+            integrated.util.map_or(-1., |v| v as f32),
+            integrated
+                .util
+                .map_or_else(|| "--".into(), |v| pct(v as f32)),
+            deg(integrated.temp.unwrap_or_default()),
+            integrated.temp.is_some_and(|t| t > 82.),
+        ),
+        (
             "NET",
             hist::NET,
             w.s.rx + w.s.tx,
@@ -69,6 +88,9 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
     ];
     let full = pw - 68.;
     let visible = |i: usize| {
+        if i == hist::IGPU {
+            return w.s.radeon.is_some();
+        }
         !(hist::GPU..=hist::GPU + 1).contains(&i)
             || w.s
                 .gpus
@@ -86,9 +108,15 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
     {
         let y = y0 + 31. + j as f32 * pitch;
         let st = w.h.st[i];
-        let io = i > hist::GPU + 1;
+        let io = matches!(i, hist::NET | hist::DISK);
         c.t(name, x, y, 20., DIM, Rail);
-        if !io {
+        if i == hist::IGPU {
+            c.t("Radeon", x + 59., y, 16., DIM, Text);
+            c.r(note, x + 172., y, 18., if bad { warn } else { INK }, Text);
+            if let Some(bytes) = integrated.shared_bytes {
+                c.r(shared_memory(bytes), x + 296., y, 15., DIM, Text);
+            }
+        } else if !io {
             c.r(
                 note,
                 x + if i == hist::MEM { 190. } else { 118. },
@@ -153,12 +181,15 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
                 }
         };
         c.b(x, ry, full, 1.5, 0x40FFFFFF);
-        if have > 0 {
+        if have > 0 && (i != hist::IGPU || ser.iter().any(Option::is_some)) {
             c.b(sx(st.median) + 3., ry - 5., 2., 12., 0xD0FFFFFF);
             if w.statistics {
                 c.b(sx(st.mean) + 3., ry - 7., 2., 16., 0xB0FFFFFF);
                 c.b(sx(st.mode) + 2., ry - 1., 4., 4., 0xB0FFFFFF);
             }
+        }
+        if v < 0. {
+            continue;
         }
         c.ops.push(Op::Tick {
             row: i,
@@ -166,7 +197,7 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
             y: ry - 8.,
             col: if bad { warn } else { s },
         });
-        if !io {
+        if i < hist::NET {
             // Share the same 96 time buckets. Reconstruct only missing legacy samples.
             let watts = w.h.series(hist::WATTS + i);
             let mut pts = vec![];
