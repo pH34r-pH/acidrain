@@ -90,7 +90,7 @@ To paint your own, use `acidrain --shot DIR --bare --pair` to create two full-si
 - **Usage forecast** shows percent used, history and projected pace. The window expected to run out first gets the large number. Otherwise the longest window leads. The planner warns if your allowance may run out early. When you list an extra reset it estimates how much would go unused.
 - **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed. This panel appears after the first successful sync. If GitHub is unavailable, the other meters continue updating.
-- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block shows the current reading. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
+- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block glides to each new reading over half a second. Numbers update immediately. Set `motion` to 0 or disable Windows animation effects for instant movement. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
 - **Act on.** Only things that need you.
 - **Stream.** Click once to arm Start or End, then click again within four seconds to confirm. A change in OBS status cancels confirmation. Twitch chat follows the channel in your settings while live.
 

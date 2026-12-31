@@ -159,6 +159,8 @@ pub enum Font {
 /// Drawing is recorded first, so an unchanged panel costs a comparison and no pixels.
 #[derive(PartialEq)]
 pub enum Op {
+    /// Composited after the static panel so the live reading can glide between samples.
+    Tick { row: usize, x: f32, y: f32, col: u32 },
     Text { s: String, x: f32, y: f32, size: f32, col: u32, font: Font, right: bool },
     Rect { x: f32, y: f32, w: f32, h: f32, col: u32 },
     Line { pts: Vec<(f32, f32)>, col: u32, w: f32 },

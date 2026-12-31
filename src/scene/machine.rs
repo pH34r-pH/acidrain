@@ -160,7 +160,12 @@ pub(super) fn draw(at: [f32; 4], w: &World, c: &mut Rec) {
                 c.b(sx(st.mode) + 2., ry - 1., 4., 4., 0xB0FFFFFF);
             }
         }
-        c.b(sx(v) + 1., ry - 8., 6., 18., if bad { warn } else { s });
+        c.ops.push(Op::Tick {
+            row: i,
+            x: sx(v) + 1.,
+            y: ry - 8.,
+            col: if bad { warn } else { s },
+        });
         if !io {
             // Share the same 96 time buckets. Reconstruct only missing legacy samples.
             let watts = w.h.series(hist::WATTS + i);
