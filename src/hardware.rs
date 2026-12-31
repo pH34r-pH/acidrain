@@ -25,21 +25,43 @@ fn status(d: &hidapi::HidDevice) -> Option<Cooler> {
     request[..2].copy_from_slice(&[0x74, 1]);
     // The Windows backend can return Ok(0) on synchronous success.
     d.write(&request).ok()?;
+    wait_for_status(|buf, ms| d.read_timeout(buf, ms).ok())
+}
+
+// A Kraken also queues periodic 75 02 reports. Drain past them until we
+// receive the requested 75 01 reply, subject to one overall deadline.
+fn wait_for_status(mut read: impl FnMut(&mut [u8], i32) -> Option<usize>) -> Option<Cooler> {
+    let end = Instant::now() + Duration::from_millis(500);
     let mut buf = [0; 64];
-    for _ in 0..5 {
-        let n = d.read_timeout(&mut buf, 250).ok()?;
+    loop {
+        let remaining = end.checked_duration_since(Instant::now())?;
+        let n = read(&mut buf, remaining.as_millis().max(1) as i32)?;
         if n == 0 {
-            break;
+            return None;
         }
         if let Some(c) = decode(&buf[..n]) {
             return Some(c);
         }
     }
-    None
+}
+
+const COOLER_TTL: Duration = Duration::from_secs(10);
+type LastReading = Option<(Instant, Cooler)>;
+
+fn update(last: &mut LastReading, sample: Option<Cooler>, now: Instant) -> Duration {
+    if let Some(value) = sample {
+        *last = Some((now, value));
+        return Duration::from_secs(3);
+    }
+    if last.is_some_and(|(at, _)| now.duration_since(at) < COOLER_TTL) {
+        return Duration::from_secs(1);
+    }
+    *last = None;
+    Duration::from_secs(30)
 }
 
 #[derive(Default)]
-pub struct Kraken(Arc<Mutex<Option<(Instant, Cooler)>>>);
+pub struct Kraken(Arc<Mutex<LastReading>>);
 impl Kraken {
     pub fn start() -> Self {
         let state = Self::default();
@@ -56,12 +78,12 @@ impl Kraken {
                     }
                     let sample = device.as_ref().and_then(status);
                     let Some(slot) = weak.upgrade() else { break };
-                    *slot.lock().unwrap() = sample.map(|v| (Instant::now(), v));
+                    let delay = update(&mut slot.lock().unwrap(), sample, Instant::now());
                     drop(slot);
                     if sample.is_none() {
                         device = None
                     }
-                    std::thread::sleep(Duration::from_secs(if device.is_some() { 3 } else { 30 }));
+                    std::thread::sleep(delay);
                 }
             });
         state
@@ -70,7 +92,7 @@ impl Kraken {
         self.0
             .lock()
             .ok()?
-            .filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
+            .filter(|(t, _)| t.elapsed() < COOLER_TTL)
             .map(|(_, c)| c)
     }
 }
@@ -128,6 +150,44 @@ mod tests {
         b[0] = 0x74;
         assert_eq!(decode(&b), None);
     }
+    #[test]
+    fn queued_periodic_reports_do_not_hide_the_requested_status() {
+        let mut calls = 0;
+        let result = wait_for_status(|buf, _| {
+            calls += 1;
+            buf[0] = 0x75;
+            buf[1] = if calls == 12 { 1 } else { 2 };
+            buf[15..19].copy_from_slice(&[35, 5, 220, 5]);
+            Some(64)
+        });
+        assert_eq!(
+            result,
+            Some(Cooler {
+                liquid: 35.5,
+                rpm: 1500
+            })
+        );
+        assert_eq!(wait_for_status(|_, _| Some(0)), None);
+    }
+
+    #[test]
+    fn brief_misses_retain_the_original_timestamp_and_expire() {
+        let now = Instant::now();
+        let mut last = None;
+        let sample = Cooler {
+            liquid: 35.,
+            rpm: 0,
+        };
+        update(&mut last, Some(sample), now);
+        assert_eq!(
+            update(&mut last, None, now + Duration::from_secs(3)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(last, Some((now, sample)));
+        update(&mut last, None, now + COOLER_TTL);
+        assert!(last.is_none());
+    }
+
     #[test]
     fn stale_or_invalid_cpu_is_unavailable() {
         assert_eq!(validate([10., 58., 50.], 12.), Some((58., Some(50.))));
