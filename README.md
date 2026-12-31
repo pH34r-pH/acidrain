@@ -26,7 +26,7 @@ Add `-Style` to theme Windows too. To build from source, clone the repo and run 
 
 ## Choose a desktop
 
-Click the gear by Usage or the launchers, then choose **Classic** or **Netrunner**. Press **Ctrl+Alt+Shift+L** to cycle through valid layouts, including your own. The selection survives sign-in. Classic is the default. Netrunner projects a translucent cube in a perspective grid, with live readings on glass panels. The room stays cached while four layers rotate independently above a slowly turning base. Bass pulses the base and core. Mids and highs change the glass motion and ring highlights. It listens to speaker output only. Set `motion` to 0 or turn off Windows animation effects to freeze it. Classic keeps its spectrum bars.
+Click the gear by Usage or the launchers, then choose **Classic** or **Netrunner**. Press **Ctrl+Alt+Shift+L** to cycle through valid layouts, including your own. The selection survives sign-in. Classic is the default. Netrunner projects a translucent cube in a perspective grid, with live readings on glass panels. The room stays cached while four layers rotate independently above a slowly turning base. The rear glass, grid and edges fade as each layer turns. Bass pulses the base and core. Mids and highs change the glass motion and ring highlights. It listens to speaker output only. Set `motion` to 0 or turn off Windows animation effects to freeze it. Classic keeps its spectrum bars.
 
 Netrunner puts Telemetry on the second display, which is also the single-monitor view. Existing layout files are preserved on upgrades. To refresh an older copy, back it up, remove `~/.acidrain/layouts/netrunner.json` and restart acidrain.
 
@@ -86,7 +86,7 @@ To paint your own, use `acidrain --shot DIR --bare --pair` to create two full-si
 
 ## The panels
 
-- **Usage** follows T3's used or remaining preference. Each provider shows its windows together (for example, OpenCode 5h, 7d and 30d), plus 28 days of tokens. Custom sources such as LeanCTX show their savings and tool breakdown underneath. Click the heading to page through additional feeds and the forecast.
+- **Usage** follows T3's used or remaining preference. Each provider shows its windows together (for example, OpenCode 5h, 7d and 30d), plus 28 days of tokens. Timed limits show the local reset date and time alongside a live countdown. A window marked **due** is waiting for a fresh reading. Custom sources such as LeanCTX show their savings and tool breakdown underneath. Click the heading to page through additional feeds and the forecast.
 - **Usage forecast** shows percent used, history and projected pace. The window expected to run out first gets the large number. Otherwise the longest window leads. The planner warns if your allowance may run out early. When you list an extra reset it estimates how much would go unused.
 - **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed. This panel appears after the first successful sync. If GitHub is unavailable, the other meters continue updating.

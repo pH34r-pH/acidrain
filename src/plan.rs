@@ -113,7 +113,7 @@ pub struct Advice {
     pub mark: f64,
     /// percent per hour
     pub pace: f64,
-    pub reset_note: String,
+    pub reset_at: f64,
 }
 /// 9.8M, 4.7B
 pub fn short(n: f64) -> String {
@@ -157,7 +157,7 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
             warn,
             mark: land,
             pace: p,
-            reset_note: format!("extra reset {}", span(h)),
+            reset_at: t,
         };
     }
     let h = (official - now) / 3600.;
@@ -175,7 +175,7 @@ pub fn advise(used: f64, pace: Option<f64>, official: f64, announced: Option<f64
         warn,
         mark: (used + p * h).min(100.),
         pace: p,
-        reset_note: format!("reset {}", span(h)),
+        reset_at: official,
     }
 }
 /// None when the reading is from a window that has ended.
