@@ -5,8 +5,9 @@
       "background": "cube",
       "panels": [
         { "panel": "clock", "offset": [18, 18], "title": "01  /  SESSION" },
-        { "panel": "apps", "anchor": "bottom_right", "offset": [-18, -18], "title": "02  /  LAUNCH", "group": 1 },
-        { "panel": "chat", "anchor": "top_right", "offset": [-18, 18], "scale": 0.66, "title": "03  /  UPLINK" }
+        { "panel": "services", "offset": [18, 410], "title": "02  /  SERVICES" },
+        { "panel": "apps", "anchor": "bottom_right", "offset": [-18, -18], "title": "03  /  LAUNCH", "group": 1 },
+        { "panel": "chat", "anchor": "top_right", "offset": [-18, 18], "scale": 0.66, "title": "04  /  UPLINK" }
       ]
     },
     {

@@ -17,6 +17,7 @@ mod hardware;
 mod live;
 mod plan;
 mod scene;
+mod services;
 mod skin;
 mod sys;
 mod t3;
@@ -494,7 +495,7 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool, profile: 
         rates::start(&c.power);
         let mut s = Stats::new();
         for _ in 0..8 {
-            s.tick();
+            s.tick(&c.services);
             std::thread::sleep(Duration::from_millis(400));
         }
         let h = Hist::load();
@@ -626,6 +627,7 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 match a {
                     Action::Settings => picker.open(Config::color(&c.primary),Some(c.layout.clone())),
                     Action::Usage(page) => usage_page = *page,
+                    Action::Services(page) => stats.services.page = *page,
                     Action::Open(w) => open(w),
                     Action::Statistics => statistics = !statistics,
                     Action::Utility(id) => {
@@ -757,7 +759,8 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                 // Recording continues while covered, just less often.
                 let awake = list.iter().any(|s| !s.covered);
                 if due && (awake || beat % 5 == 0) {
-                    stats.tick();
+                    let watching = list.iter().any(|s| s.views.iter().any(|v| v.id == Id::Services));
+                    stats.tick(if watching { &c.services } else { &[] });
                     energy::sample(&mut stats, &h, &c.power, true);
                     h.add((cfg::now() / 60.) as u32, readings(&stats));
                     if list.iter().any(|s| s.background != Background::Cube && !s.covered) {

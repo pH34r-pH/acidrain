@@ -60,6 +60,7 @@ pub struct Config {
     pub meters: Vec<Vec<String>>,
     /// Your own names for meters, by id
     pub names: std::collections::HashMap<String, String>,
+    pub services: Vec<crate::services::Service>,
     pub apps: Vec<App>,
     pub arrange: Vec<Slot>,
     /// How much the atmosphere moves, 0 (still) to 1. Readings always move.
@@ -85,6 +86,7 @@ impl Default for Config {
             display_font: "Space Grotesk".into(),
             meters: vec![],
             names: Default::default(),
+            services: vec![crate::services::Service::desktop()],
             apps: [
                 ("Discord", "Discord", "com.squirrel.Discord.Discord", 1),
                 ("Battle.net", "Battle.net", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\\Battle.net\\Battle.net Launcher.exe", 1),

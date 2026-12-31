@@ -28,7 +28,7 @@ Add `-Style` to theme Windows too. To build from source, clone the repo and run 
 
 Click the gear by Usage or the launchers, then choose **Classic** or **Netrunner**. Press **Ctrl+Alt+Shift+L** to cycle through valid layouts, including your own. The selection survives sign-in. Classic is the default. Netrunner projects a translucent cube in a perspective grid, with live readings on glass panels. The room stays cached while four layers rotate independently above a slowly turning base. The rear glass, grid and edges fade as each layer turns. Bass pulses the base and core. Mids and highs change the glass motion and ring highlights. It listens to speaker output only. Set `motion` to 0 or turn off Windows animation effects to freeze it. Classic keeps its spectrum bars.
 
-Netrunner puts Telemetry on the second display, which is also the single-monitor view. Existing layout files are preserved on upgrades. To refresh an older copy, back it up, remove `~/.acidrain/layouts/netrunner.json` and restart acidrain.
+Netrunner puts Services below Session on the first display and Telemetry on the second display, which is also the single-monitor view. Existing layout files are preserved on upgrades. To refresh an older copy, back it up, remove `~/.acidrain/layouts/netrunner.json` and restart acidrain.
 
 ### Make a layout
 
@@ -50,7 +50,7 @@ This example puts two floating panels and an audio strip on every display.
 ```
 
 - Screens run left to right and repeat when there are more displays than entries. At the top level, `single` selects a one-based screen for a single monitor. Both bundled layouts select screen 2.
-- Backgrounds are `city_left`, `city_right` or `cube`. Panels are `clock`, `apps`, `chat`, `machine`, `usage`, `alerts`, `github` and `spectrum`. Omit any you do not need. Chat appears while streaming, and GitHub appears after a successful sync.
+- Backgrounds are `city_left`, `city_right` or `cube`. Panels are `clock`, `apps`, `chat`, `machine`, `services`, `usage`, `alerts`, `github` and `spectrum`. Omit any you do not need. Chat appears while streaming, and GitHub appears after a successful sync.
 - Anchor at `top_left` (default), `top`, `top_right`, `left`, `center`, `right`, `bottom_left`, `bottom` or `bottom_right`. Offsets move right and down in a 2560 by 1440 design area. Use negative offsets to move left and up.
 - `scale` ranges from 0.25 to 4. A `title` adds a glass frame and a 44-unit header. Keep panels inside the design area without overlap. The spectrum takes `reverse` instead of a title. Use at most one per screen.
 - `group` on apps or alerts selects entries with that `monitor` number in your launcher settings. Defaults are 1 for apps and 2 for alerts.
@@ -90,7 +90,7 @@ To paint your own, use `acidrain --shot DIR --bare --pair` to create two full-si
 - **Usage forecast** shows percent used, history and projected pace. The window expected to run out first gets the large number. Otherwise the longest window leads. The planner warns if your allowance may run out early. When you list an extra reset it estimates how much would go unused.
 - **$/day** over 3, 7, 14 and 28 days, at API prices. That is a value, not a bill.
 - **GitHub** contributions, private ones included, and issues opened against closed. This panel appears after the first successful sync. If GitHub is unavailable, the other meters continue updating.
-- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block glides to each new reading over half a second. Numbers update immediately. Set `motion` to 0 or disable Windows animation effects for instant movement. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
+- **Services.** The left Netrunner display shows up to 18 services per page. Click the summary to cycle pages. The list follows the services array in your settings.\n- **Machine.** Each strip shows the last 24 hours. A thin tick marks the median and a bright block glides to each new reading over half a second. Numbers update immediately. Set `motion` to 0 or disable Windows animation effects for instant movement. Click any strip to toggle mean and mode markers. Missing GPUs are hidden.
 - **Act on.** Only things that need you.
 - **Stream.** Click once to arm Start or End, then click again within four seconds to confirm. A change in OBS status cancels confirmation. Twitch chat follows the channel in your settings while live.
 
@@ -209,6 +209,29 @@ Readings stay on your PC. It connects to GitHub through your own `gh`, to Twitch
 Choosing **Theme color (desktop + Windows)** from the gear applies the palette to the current Windows user, including dark mode, Start, taskbar, title bars and borders. It also updates the supported Terminal, VS Code and OBS theme settings. Programs that draw their own controls may ignore Windows colors or need a reload. Changing layouts alone leaves system styling unchanged.
 
 `--style` applies the current palette. Use `--undo` to turn off styling and restore saved settings. Choosing a new theme color enables styling again. Nothing is patched or injected. Before making persistent changes, acidrain saves a recovery record at `~/.acidrain/undo.json`. Undo restores only values still owned by the theme and keeps later customizations. Terminal and VS Code files must be valid JSON without comments. If recovery fails, check `acidrain.log`, fix the reported problem, then retry `--undo`. Keep the recovery file until this succeeds.
+
+## Local services
+
+The services panel is read-only. Add a `services` list to ~/.acidrain/config.json. Use one source per row. Edits take effect without restarting. The default list tracks AcidRain itself.
+
+```json
+{
+  "services": [
+    { "name": "Model API", "port": 8080 },
+    { "name": "Desktop", "process": "acidrain" },
+    { "name": "Build worker", "task": "Build worker" },
+    { "name": "Database", "container": "db" }
+  ]
+}
+```
+
+- A TCP port is live if Windows lists a listener on any local address. Its metrics cover the owning processes, counting each PID once. A listening socket does not guarantee a healthy API.
+- A process name matches all running instances, with or without .exe. A scheduled task uses its Task Scheduler path and includes its worker processes.
+- A container uses its exact local Docker name. Only the local docker_engine pipe is queried. A stopped or missing container shows offline. Unavailable monitoring data shows unknown. A dash means a rate needs another sample.
+- CPU is a percentage of total host CPU capacity. Windows RAM is the private working set. Docker RAM excludes inactive file cache when available. Windows I/O includes file, device and network reads and writes. Docker I/O is block reads and writes. Host Disk shows separate volume read and write rates across the PC.
+- Samples refresh roughly every three seconds while the desktop is visible. No services are started or stopped. Rows can share a process, so avoid adding their numbers together.
+
+On an existing Netrunner layout, insert `{ "panel": "services", "offset": [18, 410], "title": "02  /  SERVICES" }` below the clock on the first screen. Existing layout files are preserved on upgrades.
 
 ## Limits
 
