@@ -2,6 +2,7 @@
 //! Every mark is a reading: nothing here is decoration pretending to be data.
 mod usage_panel;
 mod machine;
+mod services_panel;
 use crate::cfg::{App, Config};
 use crate::gfx::*;
 use crate::hist::{self, Hist};
@@ -16,14 +17,14 @@ pub enum Id {
     #[serde(rename="usage")] Limits,
     #[serde(rename="alerts")] Act,
     #[serde(rename="github")] Git,
-    Machine, Spectrum,
+    Machine, Services, Spectrum,
 }
 impl Id {
     pub fn size(self)->(f32,f32) {
         match self {
             Self::Clock => (700.,330.), Self::Apps => (820.,140.), Self::Chat => (700.,1440.),
             Self::Limits => (980.,520.), Self::Act => (720.,230.), Self::Git => (700.,210.),
-            Self::Machine => (440.,700.), Self::Spectrum => (800.,128.),
+            Self::Services => (700.,952.), Self::Machine => (440.,700.), Self::Spectrum => (800.,128.),
         }
     }
 }
@@ -35,6 +36,7 @@ pub enum Action {
     Open(String),
     Settings,
     Usage(usize),
+    Services(usize),
 }
 pub struct World<'a> {
     pub s: &'a Stats,
@@ -420,6 +422,7 @@ pub fn draw(id: Id, at: [f32; 4], w: &World, c: &mut Rec) {
             c.zones.push((at, Action::Open("https://github.com/issues".into())));
         }
         Id::Machine => machine::draw(at,w,c),
+        Id::Services => services_panel::draw(at,w,c),
     }
 }
 

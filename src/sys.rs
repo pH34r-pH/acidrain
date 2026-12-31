@@ -1,6 +1,7 @@
 //! Desktop metrics. Optional vendor sensor bridges live in hardware.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use crate::services::{Monitor, Process, Service, Listeners};
 use windows::core::*;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -77,7 +78,8 @@ pub struct Stats {
     last_ms: u64,
     last_proc_ms: u64,
     cores: Vec<[i64; 2]>,
-    procs: HashMap<usize, i64>,
+    procs: HashMap<u32, Process>,
+    pub services: Monitor,
     net: (u32, u64, u64),
     buf: Vec<u64>,
     nvml: Option<Nvml>,
@@ -91,16 +93,22 @@ impl Stats {
     }
 
     /// Call about once a second. Slower-moving sources are read less often.
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, services: &[Service]) {
         let now = unsafe { GetTickCount64() };
         self.clock(now);
         self.cpu();
         self.memory();
         self.network(now);
         self.sensors(now);
+        self.services.poll(services);
         if self.ticks % 3 == 0 {
-            self.processes(now);
-            self.connections();
+            let valid = self.processes(now);
+            let listeners = self.connections(!services.is_empty());
+            if valid {
+                self.services.sample(services, &self.procs, listeners, self.threads.len().max(1));
+            } else {
+                self.services.rows.clear();
+            }
         }
         if self.ticks % 2 == 0 {
             if let Some(n) = &self.nvml {
@@ -158,7 +166,7 @@ impl Stats {
         }
     }
 
-    fn processes(&mut self, now: u64) {
+    fn processes(&mut self, now: u64) -> bool {
         let mut got = 0u32;
         self.buf.resize(self.buf.len().max(1 << 16), 0);
         loop {
@@ -168,7 +176,7 @@ impl Stats {
                 break;
             }
             if st as u32 != 0xC0000004 || len > 64 << 20 {
-                return;
+                return false;
             }
             self.buf.resize(got as usize / 8 + 8192, 0);
         }
@@ -183,17 +191,27 @@ impl Stats {
         unsafe {
             loop {
                 let u = |o: usize| (p.add(o) as *const u64).read_unaligned();
-                let pid = u(80) as usize;
+                let pid = u(80) as u32;
                 if pid != 0 {
                     let len = (p.add(56) as *const u16).read_unaligned() as usize / 2;
                     let s = String::from_utf16_lossy(std::slice::from_raw_parts(u(64) as *const u16, len));
                     let name = s.strip_suffix(".exe").unwrap_or(&s).to_string();
-                    let cpu = (u(40) + u(48)) as i64;
-                    let used = self.procs.get(&pid).map_or(0, |old| (cpu - old).max(0));
-                    let ws = if name.starts_with("vmmem") || name == "Memory Compression" { u(144) } else { u(8) } as f32 / GB;
-                    seen.insert(pid, cpu);
+                    let cpu = u(40) + u(48);
+                    let started = u(32);
+                    let old = self.procs.get(&pid).filter(|p| p.started == started);
+                    let used = old.map(|p| cpu.saturating_sub(p.cpu_ticks));
+                    let bytes = if name.starts_with("vmmem") || name == "Memory Compression" { u(144) } else { u(8) };
+                    let ws = bytes as f32 / GB;
+                    // ReadTransferCount + WriteTransferCount include non-disk I/O.
+                    let io = u(232).saturating_add(u(240));
+                    let seconds = now.saturating_sub(self.last_proc_ms).max(1) as f32 / 1000.;
+                    seen.insert(pid, Process {
+                        name: name.clone(), parent: u(88) as u32, started, cpu_ticks: cpu, io,
+                        ram: bytes, cpu: used.map(|t| 100. * t as f32 / budget.max(1.)),
+                        rate: old.map(|p| io.saturating_sub(p.io) as f32 / seconds),
+                    });
                     if let Some(n) = friend(&name) {
-                        self.friends.insert(pid as u32, n);
+                        self.friends.insert(pid, n);
                     }
                     if !self.running.contains(&name) {
                         self.running.insert(name.clone());
@@ -203,7 +221,7 @@ impl Stats {
                     }
                     let e = by.entry(name).or_default();
                     e.0 += ws;
-                    e.1 += used as f32;
+                    e.1 += used.unwrap_or_default() as f32;
                 }
                 match (p as *const u32).read_unaligned() {
                     0 => break,
@@ -219,22 +237,32 @@ impl Stats {
         self.top_mem = v.iter().take(5).map(|(n, x)| (n.clone(), x.0)).collect();
         v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
         self.top_cpu = v.iter().take(5).map(|(n, x)| (n.clone(), if first { 0. } else { 100. * x.1 / budget })).collect();
+        true
     }
 
     /// Counts established TCP connections that leave this network. Only the owning program is looked at.
-    fn connections(&mut self) {
+    fn connections(&mut self, watch: bool) -> Listeners {
         self.links.clear();
+        let mut listeners = Listeners::default();
+        let table = if watch { TCP_TABLE_OWNER_PID_ALL } else { TCP_TABLE_OWNER_PID_CONNECTIONS };
         for (af, row, remote, state, pid) in [(2u32, 24usize, 12usize, 0usize, 20usize), (23, 56, 24, 48, 52)] {
             unsafe {
                 let mut len = 0;
-                GetExtendedTcpTable(None, &mut len, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+                GetExtendedTcpTable(None, &mut len, false, af, table, 0);
                 let mut b = vec![0u8; len as usize + 4096];
                 len = b.len() as u32;
-                if GetExtendedTcpTable(Some(b.as_mut_ptr() as _), &mut len, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0 {
+                if GetExtendedTcpTable(Some(b.as_mut_ptr() as _), &mut len, false, af, table, 0) != 0 {
+                    listeners.incomplete = true;
                     continue;
                 }
                 let u = |r: &[u8], o: usize| u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
                 for r in b[4..].chunks_exact(row).take(u(&b, 0) as usize) {
+                    if u(r, state) == 2 {
+                        let offset = if af == 2 { 8 } else { 20 };
+                        let port = u16::from_be_bytes([r[offset], r[offset + 1]]);
+                        listeners.ports.entry(port).or_default().push(u(r, pid));
+                        continue;
+                    }
                     let a = &r[remote..];
                     let near = if af == 2 { a[0] == 127 || a[0] == 10 || (a[0] == 192 && a[1] == 168) || (a[0] == 100 && a[1] & 0xC0 == 64) } else { a[..15].iter().all(|x| *x == 0) || a[0] & 0xFE == 0xFC || a[0] == 0xFE };
                     if u(r, state) == 5 && !near {
@@ -245,6 +273,7 @@ impl Stats {
                 }
             }
         }
+        listeners
     }
 
     fn network(&mut self, now: u64) {
