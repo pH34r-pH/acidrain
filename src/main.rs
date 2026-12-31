@@ -1,6 +1,7 @@
 //! acidrain: a live desktop that stays out of the way. See README.md.
 #![windows_subsystem = "windows"]
 mod arrange;
+mod ticks;
 mod audio;
 mod cfg;
 mod layout;
@@ -61,6 +62,7 @@ struct View {
     title: Option<String>,
     group: Option<usize>,
     dirty: bool,
+    ticks: Option<ticks::Overlay>,
     ops: Vec<Op>,
     zones: Vec<([f32; 4], Action)>,
 }
@@ -114,7 +116,7 @@ impl Screen {
             if slot.panel == Id::Spectrum {
                 self.equalizer = Some((place.rect,slot.reverse));
             } else {
-                self.views.push(View { id: slot.panel, place, title: slot.title.clone(), group: slot.group, dirty: true, ops: vec![], zones: vec![] });
+                self.views.push(View { id: slot.panel, place, title: slot.title.clone(), group: slot.group, dirty: true, ticks: None, ops: vec![], zones: vec![] });
             }
         }
     }
@@ -183,7 +185,7 @@ impl Screen {
         for v in &mut self.views { v.dirty = !v.ops.is_empty(); }
         self.bars = [-1; BARS];
     }
-    fn paint_panels(&mut self, dc: HDC, ink: &Ink, w: &World) -> Result<()> {
+    fn paint_panels(&mut self, dc: HDC, ink: &Ink, w: &World, glide: bool) -> Result<()> {
         let mut status = Ok(());
         for v in &mut self.views {
             let mut rec = scene::Rec { ink, ops: Vec::with_capacity(v.ops.len()), zones: Vec::with_capacity(v.zones.len()) };
@@ -193,7 +195,7 @@ impl Screen {
             if let Some(title) = &v.title {
                 if !rec.ops.is_empty() { scene::glass(&mut rec, v.place.content, title, w.c); }
             }
-            if !v.dirty && rec.ops == v.ops {
+            if !v.dirty && rec.ops == v.ops && (glide || !v.ticks.as_ref().is_some_and(|t| t.moving())) {
                 v.zones = rec.zones;
                 continue;
             }
@@ -205,13 +207,21 @@ impl Screen {
             if let Some(w) = &self.wall {
                 w.tint(&mut d, r);
             }
-            let result = ink.draw(&mut d, (0., 0.), v.place.scale, &rec.ops)
-                .and_then(|()| unsafe { BitBlt(dc, r.x, r.y, r.w, r.h, Some(d.dc), 0, 0, SRCCOPY) });
-            if let Err(e) = result {
+            if let Err(e) = ink.draw(&mut d, (0., 0.), v.place.scale, &rec.ops) {
+                status = Err(e);
+                continue;
+            }
+            let src = d.dc;
+            let overlay = if v.id == Id::Machine {
+                let previous = if glide { v.ticks.as_ref() } else { None };
+                Some(ticks::Overlay::new(d, &rec.ops, v.place.scale, previous, Instant::now()))
+            } else { None };
+            if let Err(e) = unsafe { BitBlt(dc, r.x, r.y, r.w, r.h, Some(src), 0, 0, SRCCOPY) } {
                 // Don't cache an unpresented frame or starve the other panels.
                 status = Err(e);
                 continue;
             }
+            v.ticks = overlay;
             v.zones = rec.zones;
             v.ops = rec.ops;
             v.dirty = false;
@@ -523,7 +533,7 @@ fn shot(dir: &Path, fake: bool, frames: usize, bare: bool, pair: bool, profile: 
                 continue;
             }
             let world = World { s: &s, h: &h, p: &p, l: &l, c: &c, now: cfg::now(), off: plan::utc_offset(), armed: false, statistics: false, usage_page: 0, group: None, left: false };
-            sc.paint_panels(out.dc, &ink, &world)?;
+            sc.paint_panels(out.dc, &ink, &world, false)?;
             let busy = Flow { net: 0.8, net_in: 0.7, disk: 0.6, reads: 0.6, page: 0.6, threads: (0..24).map(|i| 0.1 + 0.7 * ((i * i * 7 % 13) as f32 / 13.)).collect(), gpus: vec![(0.18, 0.2), (0.74, 0.77)], memory: 0.61, low_memory: false, hot: [false; 3], links: [("OpenAI", 6), ("Anthropic", 4), ("Microsoft", 3)].into() };
             if sc.background != Background::Cube {
                 (0..90).for_each(|_| sc.animate(out.dc, &busy, Instant::now(), 1. / 15., c.motion, &[]));
@@ -776,6 +786,11 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                     }
                     fresh = true;
                 }
+                if due {
+                    let mut fx = BOOL(1);
+                    let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut fx as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+                    calm = !fx.as_bool();
+                }
                 let state = shared.lock().unwrap().clone();
                 let armed = confirm.armed(&state, now);
                 for s in &mut list {
@@ -791,19 +806,14 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         s.paint_wall(dc);
                     }
                     let w = World { s: &stats, h: &h, p: &p, l: &state, c: &c, now: cfg::now(), off: plan::utc_offset(), armed, statistics, usage_page, group: None, left: false };
-                    let r = s.paint_panels(dc, &ink, &w);
+                    let r = s.paint_panels(dc, &ink, &w, !calm && c.motion > 0. && !s.covered);
                     ReleaseDC(Some(s.win), dc);
                     if let Err(e) = r {
                         retry_frame = true;
                         log(&e);
                     }
                 }
-                if due {
-                    beat += 1;
-                    let mut fx = BOOL(1);
-                    let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut fx as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                    calm = !fx.as_bool();
-                }
+                if due { beat += 1; }
                 let motion = if calm { 0. } else { c.motion.clamp(0., 1.) };
                 let needed = list.iter().any(|s| s.needs_audio(motion));
                 if needed && (!audio_active || (due && beat % 4 == 0)) {
@@ -828,7 +838,12 @@ fn run(quit: HANDLE, always: bool) -> Result<()> {
                         continue;
                     }
                     s.animate(dc, &f, last_frame, dt, motion, &sound.bars);
-                    let r = s.paint_bars(dc, &sound.bars, &k);
+                    let r = s.views.iter_mut().try_for_each(|v| {
+                        if let Some(ticks) = &mut v.ticks {
+                            ticks.advance(dc, v.place.rect, last_frame)?;
+                        }
+                        Ok(())
+                    }).and_then(|()| s.paint_bars(dc, &sound.bars, &k));
                     ReleaseDC(Some(s.win), dc);
                     if let Err(e) = r {
                         if !retry_frame { log(&e); }
