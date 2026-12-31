@@ -52,7 +52,10 @@ pub struct Stats {
     pub compressed: f32,
     pub top_mem: Vec<(String, f32)>,
     pub top_cpu: Vec<(String, f32)>,
+    /// Discrete boards have independent power and fan sensors.
     pub gpus: Vec<Gpu>,
+    pub radeon: Option<crate::radeon::Sample>,
+    integrated: crate::radeon::Reader,
     pub rx: f32,
     pub tx: f32,
     pub rx_hist: Hist,
@@ -111,6 +114,7 @@ impl Stats {
             }
         }
         if self.ticks % 2 == 0 {
+            self.radeon = self.integrated.sample();
             if let Some(n) = &self.nvml {
                 n.read(&mut self.gpus);
             }

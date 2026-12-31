@@ -4,7 +4,11 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 pub const WATTS: usize = 10; // CPU, RAM, GPU0, GPU1
-pub const N: usize = WATTS + 4;
+// Integrated graphics share package power. Append their independent readings
+// after the v2 fields so the time series for existing cards keep their IDs.
+pub const IGPU: usize = WATTS + 4;
+pub const IGPU_TEMP: usize = IGPU + 1;
+pub const N: usize = IGPU_TEMP + 1;
 pub const CPU: usize = 0;
 pub const MEM: usize = 1;
 pub const GPU: usize = 2; // and 3
@@ -18,6 +22,7 @@ const GUESS: [[f32; 3]; N] = [
     [0., 15., 100.], [30., 70., 100.], [0., 5., 100.], [0., 5., 100.], [0., 2e4, 5e7], [0., 5e5, 5e8], [0., 3e4, 2e6],
     [35., 50., 90.], [28., 45., 84.], [28., 45., 84.],
     [0., 50., 200.], [0., 8., 16.], [0., 20., 150.], [0., 20., 150.],
+    [0., 5., 100.], [28., 45., 84.],
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -69,7 +74,7 @@ pub fn stats(v: &mut [f32]) -> St {
 
 impl Hist {
     fn path() -> std::path::PathBuf {
-        cfg::dir().join("history-v2.bin")
+        cfg::dir().join("history-v3.bin")
     }
     pub fn load() -> Hist {
         let mut h = Hist { persist: true, ..Default::default() };
@@ -78,8 +83,13 @@ impl Hist {
         let raw = match std::fs::read(Self::path()) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let old = std::fs::read(cfg::dir().join("history.bin")).unwrap_or_default();
-                let b = migrate(&old);
+                let b = match std::fs::read(cfg::dir().join("history-v2.bin")) {
+                    Ok(old) => migrate_v2(&old),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        migrate(&std::fs::read(cfg::dir().join("history.bin")).unwrap_or_default())
+                    }
+                    Err(_) => return h,
+                };
                 if !b.is_empty() { let _ = cfg::replace(&Self::path(), None, &b); }
                 b
             }
@@ -154,6 +164,15 @@ impl Hist {
         sum.map(|(s, n)| if n > 0 { Some(s / n as f32) } else { None })
     }
 }
+fn migrate_v2(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in raw.as_chunks::<{4 + 4 * IGPU}>().0 {
+        out.extend_from_slice(row);
+        for _ in IGPU..N { out.extend_from_slice(&(-1f32).to_le_bytes()); }
+    }
+    out
+}
+
 // Preserve utilization but discard the old Radeon-as-CPU proxy. -1 is a gap.
 fn migrate(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -185,6 +204,19 @@ mod tests {
         h.add(23, v);
         h.add(24, v);
         assert!(h.series(WATTS).iter().all(Option::is_none));
+    }
+    #[test]
+    fn migration_keeps_each_v2_row_and_leaves_integrated_history_empty() {
+        let mut old = Vec::new();
+        let mut expected = Vec::new();
+        for m in [12, 13] {
+            let mut v = std::array::from_fn(|i| i as f32 + m as f32);
+            old.extend_from_slice(&bytes(&(m, v))[..4 + 4 * IGPU]);
+            v[IGPU..].fill(-1.);
+            expected.extend(bytes(&(m, v)));
+        }
+        old.push(0);
+        assert_eq!(migrate_v2(&old), expected);
     }
     #[test]
     fn known_stats() {
